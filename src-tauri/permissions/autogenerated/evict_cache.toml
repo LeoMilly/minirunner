@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-evict-cache"
+description = "Enables the evict_cache command without any pre-configured scope."
+commands.allow = ["evict_cache"]
+
+[[permission]]
+identifier = "deny-evict-cache"
+description = "Denies the evict_cache command without any pre-configured scope."
+commands.deny = ["evict_cache"]

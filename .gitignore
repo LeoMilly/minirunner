@@ -1,0 +1,14 @@
+/target
+**/target
+node_modules
+dist
+.DS_Store
+*.log
+.idea
+.vscode
+src-tauri/gen
+src-tauri/WixTools
+*.dmg
+*.app
+.cache
+coverage

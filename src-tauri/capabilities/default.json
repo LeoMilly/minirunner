@@ -1,0 +1,26 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "MiniRunner dashboard window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-unminimize",
+    "core:window:allow-close",
+    "core:tray:default",
+    "allow-snapshot",
+    "allow-save-config",
+    "allow-set-secret",
+    "allow-delete-secret",
+    "allow-pause",
+    "allow-resume",
+    "allow-emergency-drain",
+    "allow-sync-now",
+    "allow-restart-worker",
+    "allow-evict-cache",
+    "allow-cleanup-cache"
+  ]
+}

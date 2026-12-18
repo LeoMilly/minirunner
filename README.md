@@ -1,3 +1,115 @@
-# New repo
+# MiniRunner
 
-This repo was created by a Cursor cloud agent.
+Menu-bar app for a 16 GB Mac mini that hosts a few GitHub Actions runners, keeps a shared LRU cache warm, and publishes one GitHub Actions variable so every job picks a runner before it starts.
+
+The Rust core lives in `crates/minirunner-core` and has no Tauri or macOS-only dependencies. `src-tauri` is the tray, the WebView window, and the GitHub client. `src/` is the React dashboard. Closing the window unloads the WebView. Quit writes `free_slots: 0` to `MINIRUNNER_STATE` first, so new jobs leave the Mac immediately.
+
+## Mac mini
+
+- Apple silicon, 16 GB RAM, macOS 12 or newer
+- Docker Desktop or OrbStack for Linux runners
+- A private GitHub repository or organization. MiniRunner rejects public repositories
+- A GitHub App (organization → Actions variables, self-hosted runners, and billing) or a fine-grained PAT with the same rights
+
+Linux containers use up to `container_memory_gb × max_concurrent`. The default is 6 GB × 2. That stays under 14 GB so macOS keeps a little RAM. `min_idle` is how many warm runners stay up. `max_idle` is the ceiling. `max_concurrent` is the hard cap. Node builds get `NODE_OPTIONS=--max-old-space-size`.
+
+## Configure
+
+The file is `~/.config/minirunner/config.toml`. The first launch writes the defaults. Secrets never go in that file. The PAT and the GitHub App private key go to the macOS Keychain (`com.minirunner.app`, accounts `github_pat` and `github_app_private_key`). App id and installation id are not secret and stay in the config.
+
+```toml
+[github]
+scope = "org" # "repo" | "org"
+target = "your-org-or-repo"
+auth_mode = "github_app" # "github_app" | "pat"
+
+[runners]
+os_mode = "linux" # "linux" | "macos" | "both"
+linux_runtime = "docker" # "docker" | "orbstack"
+max_concurrent = 2
+container_memory_gb = 6
+min_idle = 1
+max_idle = 2
+node_max_old_space_mb = 4096
+```
+
+Scaling pauses new work after three high samples (CPU at or above 80%, or memory pressure at `warn`). Free disk under 12 GB stops new workers immediately. The cache keeps pnpm, npm, Yarn, `.next`, Cargo, Go, pip, DerivedData, Homebrew, CocoaPods, and SPM under `~/Library/Application Support/MiniRunner/cache`, and deletes `_work` when a job ends. Entries older than 14 days, over 30 GB, or sitting on a volume with under 25 GB free are evicted oldest-first. Paths used by a running job stay.
+
+## Routing
+
+`MINIRUNNER_STATE` is a JSON object:
+
+```json
+{"free_slots":1,"mac_label":"minirunner-linux","overflow_label":"ubuntu-latest","updated_at":0}
+```
+
+The app pushes it when free slots or the overflow label change, and again every 120 seconds. Overflow uses the `github_free` provider while included minutes stay under `monthly_cap_percent` (default 80). At the cap it uses the next `label` provider, such as Blacksmith. Those providers need no API key. A missing or stale value (older than 300 seconds) falls through to the first non-local label.
+
+Copy the route job from the Router tab, or start from [`examples/ci-workflow.yml`](examples/ci-workflow.yml). The job reads `vars.MINIRUNNER_STATE` and the build job uses `runs-on: ${{ needs.route.outputs.runner }}`.
+
+## Build
+
+```bash
+npm install
+npm run tauri dev
+npm run tauri build -- --target aarch64-apple-darwin --bundles dmg
+```
+
+`npm run dev` opens the dashboard in a browser with a live preview and no Rust process. `cargo test` runs the core only, including on Linux, and does not need GTK or WebKit. `cargo check -p minirunner` compiles the tray shell. On Linux that needs the Tauri system packages (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`).
+
+Keep the app alive across crashes with the LaunchAgent:
+
+```bash
+cp resources/com.minirunner.app.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.minirunner.app.plist
+```
+
+`KeepAlive` and `RunAtLoad` bring it back within a few seconds. Install the `.app` at `/Applications/MiniRunner.app` first. The unsigned DMG from `.github/workflows/release-macos.yml` is enough for a machine you administer. Set `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, and `APPLE_SIGNING_IDENTITY` on the repository when you want the workflow to sign it.
+
+---
+
+# MiniRunner (한국어)
+
+16GB Mac mini에서 GitHub Actions self-hosted runner 몇 개를 메뉴 막대로 돌리는 앱입니다. 공유 캐시는 LRU로 유지하고, 잡이 시작되기 전에 GitHub Actions 변수 하나로 러너를 고릅니다.
+
+Rust 핵심은 `crates/minirunner-core`에 있습니다. Tauri와 macOS 전용 의존성이 없어서 Linux에서도 `cargo test`가 통과합니다. `src-tauri`가 트레이, WebView, GitHub 클라이언트입니다. `src/`가 React 대시보드입니다. 창을 닫으면 WebView만 내려가고 트레이는 남습니다. 종료하면 프로세스가 죽기 전에 `MINIRUNNER_STATE`의 `free_slots`를 0으로 올려서 새 잡은 바로 다른 제공자로 갑니다.
+
+## Mac mini
+
+- Apple Silicon, RAM 16GB, macOS 12 이상
+- Linux 러너는 Docker Desktop 또는 OrbStack
+- 비공개 GitHub 저장소 또는 조직. 공개 저장소는 거절합니다
+- GitHub App(조직 Actions 변수, self-hosted runner, 결제 조회) 또는 같은 권한의 fine-grained PAT
+
+Linux 컨테이너 메모리는 `container_memory_gb × max_concurrent`입니다. 기본값은 6GB × 2이고, 16GB 머신에서 OS 여유를 남기려고 14GB를 넘기면 설정이 거절됩니다. `min_idle`은 따뜻하게 유지할 러너 수, `max_idle`은 그 상한, `max_concurrent`는 전체 상한입니다. Node 빌드에는 `NODE_OPTIONS=--max-old-space-size`가 들어갑니다.
+
+## 설정
+
+파일은 `~/.config/minirunner/config.toml`입니다. 처음 실행하면 기본값이 써집니다. 비밀은 이 파일에 넣지 않습니다. PAT와 GitHub App 개인 키는 macOS 키체인입니다(서비스 `com.minirunner.app`, 계정 `github_pat`, `github_app_private_key`). App ID와 Installation ID는 비밀이 아니라서 설정 파일에 있습니다.
+
+스케일링은 CPU 80% 이상 또는 메모리 압력이 `warn`인 샘플이 3번 연속이면 새 작업을 멈춥니다. 디스크 여유 공간이 12GB 미만이면 새 워커를 바로 멈춥니다. 캐시는 `~/Library/Application Support/MiniRunner/cache` 아래 pnpm, npm, Yarn, `.next`, Cargo, Go, pip, DerivedData, Homebrew, CocoaPods, SPM을 두고, 잡이 끝나면 `_work`를 지웁니다. 14일보다 오래됐거나, 합이 30GB를 넘거나, 볼륨 여유 공간이 25GB 미만이면 가장 오래 안 쓴 항목부터 지웁니다. 실행 중인 잡이 쓰는 경로는 남깁니다.
+
+## 라우팅
+
+`MINIRUNNER_STATE` JSON은 `free_slots`, `mac_label`, `overflow_label`, `updated_at`입니다. 빈 슬롯이나 overflow 라벨이 바뀌면 즉시 올리고, 120초마다 한 번 더 올립니다. 포함된 분 사용량이 `monthly_cap_percent`(기본 80%) 미만이면 overflow는 `github_free`입니다. 한도에 닿으면 다음 `label` 제공자(예: Blacksmith)로 넘어갑니다. 그 제공자의 API 키는 필요 없습니다. 값이 없거나 300초보다 오래되면 첫 번째 비로컬 라벨로 갑니다.
+
+Router 탭에서 route job YAML을 복사하거나 [`examples/ci-workflow.yml`](examples/ci-workflow.yml)을 비공개 저장소 워크플로로 넣으면 됩니다. route 잡은 `vars.MINIRUNNER_STATE`를 읽고, build 잡은 `runs-on: ${{ needs.route.outputs.runner }}`를 씁니다.
+
+## 빌드
+
+```bash
+npm install
+npm run tauri dev
+npm run tauri build -- --target aarch64-apple-darwin --bundles dmg
+```
+
+`npm run dev`는 Rust 없이 브라우저에서 대시보드 미리보기를 엽니다. `cargo test`는 핵심 크레이트만 돌며 Linux에서 GTK/WebKit이 필요 없습니다. `cargo check -p minirunner`는 트레이 셸을 컴파일합니다. Linux에서는 Tauri 시스템 패키지(`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`)가 필요합니다.
+
+크래시 후 다시 띄우려면 LaunchAgent를 등록합니다.
+
+```bash
+cp resources/com.minirunner.app.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.minirunner.app.plist
+```
+
+`KeepAlive`와 `RunAtLoad`가 몇 초 안에 다시 실행합니다. 먼저 `/Applications/MiniRunner.app`에 설치합니다. `.github/workflows/release-macos.yml`의 서명 없는 DMG로 본인 Mac에는 충분합니다. 서명이 필요하면 저장소 시크릿 `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`를 넣습니다.
