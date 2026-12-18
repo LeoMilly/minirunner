@@ -1,4 +1,14 @@
-import type { AppConfig, Snapshot } from "../types";
+import type {
+  AppConfig,
+  ConnectionReport,
+  EnvironmentReport,
+  InstallationDetection,
+  LaunchAgentStatus,
+  ManifestFlowResult,
+  ManifestProgress,
+  Scope,
+  Snapshot,
+} from "../types";
 import {
   previewCleanup,
   previewDeleteSecret,
@@ -9,6 +19,12 @@ import {
   previewResume,
   previewSaveConfig,
   previewSetSecret,
+  previewConnectionTest,
+  previewDetectInstallation,
+  previewEnvironment,
+  previewLaunchAgentStatus,
+  previewManifest,
+  previewSetLaunchAgent,
   previewSnapshot,
   previewSync,
 } from "./mock";
@@ -75,6 +91,48 @@ export async function setSecret(account: string, value: string): Promise<Snapsho
 export async function deleteSecret(account: string): Promise<Snapshot> {
   if (!isTauri()) return previewDeleteSecret(account);
   return invoke<Snapshot>("delete_secret", { account });
+}
+
+export async function launchAgentStatus(): Promise<LaunchAgentStatus> {
+  if (!isTauri()) return previewLaunchAgentStatus();
+  return invoke<LaunchAgentStatus>("launch_agent_status");
+}
+
+export async function setLaunchAgent(enabled: boolean): Promise<LaunchAgentStatus> {
+  if (!isTauri()) return previewSetLaunchAgent(enabled);
+  return invoke<LaunchAgentStatus>("set_launch_agent", { enabled });
+}
+
+export async function checkEnvironment(options?: { recheck?: boolean }): Promise<EnvironmentReport> {
+  if (!isTauri()) return previewEnvironment(Boolean(options?.recheck));
+  return invoke<EnvironmentReport>("check_environment");
+}
+
+export async function startGithubManifest(
+  scope: Scope,
+  target: string,
+  onProgress?: (progress: ManifestProgress) => void,
+): Promise<ManifestFlowResult> {
+  if (!isTauri()) return previewManifest(scope, target, onProgress);
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<ManifestProgress>("manifest-progress", (event) => {
+    onProgress?.(event.payload);
+  });
+  try {
+    return await invoke<ManifestFlowResult>("start_github_manifest_flow", { scope, target });
+  } finally {
+    unlisten();
+  }
+}
+
+export async function detectInstallation(): Promise<InstallationDetection> {
+  if (!isTauri()) return previewDetectInstallation();
+  return invoke<InstallationDetection>("detect_github_installation");
+}
+
+export async function testGithubConnection(): Promise<ConnectionReport> {
+  if (!isTauri()) return previewConnectionTest();
+  return invoke<ConnectionReport>("test_github_connection");
 }
 
 export async function listenSnapshot(onSnapshot: (snapshot: Snapshot) => void): Promise<() => void> {

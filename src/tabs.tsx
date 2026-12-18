@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, Card, Field, Gauge, Segmented, Sparkline, inputClass } from "./components";
-import { cleanupCache, emergencyDrain, evictCache, pauseRunners, restartWorker, resumeRunners, saveConfig, setSecret, syncNow } from "./lib/api";
+import { cleanupCache, emergencyDrain, evictCache, pauseRunners, restartWorker, resumeRunners, saveConfig, syncNow } from "./lib/api";
+import { GithubConnect, LaunchAgentCard } from "./setup";
 import { copyText, formatBytes, formatClock, formatDuration, formatGb } from "./lib/format";
 import { routeYaml } from "./lib/yaml";
 import type { AppConfig, Provider, ProviderKind, Snapshot } from "./types";
@@ -119,6 +120,7 @@ export function OverviewTab({
           </ul>
         </Card>
       </div>
+      <LaunchAgentCard />
       <div className="flex flex-wrap gap-2">
         <Button
           testId="pause-toggle"
@@ -419,8 +421,6 @@ export function RouterTab({
 }) {
   const form = useDraft(snapshot);
   const [copied, setCopied] = useState(false);
-  const [pat, setPat] = useState("");
-  const [appKey, setAppKey] = useState("");
   const [draftProvider, setDraftProvider] = useState<Provider>({
     name: "",
     kind: "label",
@@ -541,63 +541,18 @@ export function RouterTab({
             While usage stays under the GitHub Free cap, overflow uses that label. At the cap, the next label provider takes over. No third-party API key is required.
           </p>
         </Card>
-        <Card title="GitHub credentials">
-          <p className="mb-3 text-xs text-zinc-500">
-            PAT and the GitHub App private key are stored in the macOS Keychain, never in config.toml.
-            {" "}
-            {snapshot.credentials.pat_configured ? "PAT stored." : "PAT missing."}
-            {" "}
-            {snapshot.credentials.app_key_configured ? "App key stored." : "App key missing."}
-          </p>
-          <div className="grid gap-3">
-            <Field label="Auth mode">
-              <Segmented
-                value={form.draft.github.auth_mode}
-                onChange={(auth_mode) => form.update((config) => ({ ...config, github: { ...config.github, auth_mode } }))}
-                options={[
-                  { id: "github_app", label: "GitHub App" },
-                  { id: "pat", label: "PAT" },
-                ]}
-              />
-            </Field>
-            <Field label="App ID">
-              <input className={inputClass} value={form.draft.github.app_id} onChange={(event) => form.update((config) => ({ ...config, github: { ...config.github, app_id: event.target.value } }))} />
-            </Field>
-            <Field label="Installation ID">
-              <input className={inputClass} value={form.draft.github.installation_id} onChange={(event) => form.update((config) => ({ ...config, github: { ...config.github, installation_id: event.target.value } }))} />
-            </Field>
-            <Field label="Personal access token">
-              <input className={inputClass} type="password" autoComplete="off" value={pat} placeholder={snapshot.credentials.pat_configured ? "Stored in Keychain" : "github_pat_…"} onChange={(event) => setPat(event.target.value)} />
-            </Field>
-            <Field label="GitHub App private key">
-              <textarea className={`${inputClass} min-h-24 font-mono text-xs`} value={appKey} placeholder={snapshot.credentials.app_key_configured ? "Stored in Keychain" : "-----BEGIN PRIVATE KEY-----"} onChange={(event) => setAppKey(event.target.value)} />
-            </Field>
-          </div>
-          <div className="mt-3">
-            <Button
-              tone="primary"
-              testId="save-credentials"
-              onClick={() => {
-                run(
-                  snapshot,
-                  onSnapshot,
-                  (async () => {
-                    let next = await saveConfig(form.draft);
-                    if (pat.trim()) next = await setSecret("github_pat", pat.trim());
-                    if (appKey.trim()) next = await setSecret("github_app_private_key", appKey.trim());
-                    return next;
-                  })(),
-                  () => {
-                    setPat("");
-                    setAppKey("");
-                    form.setDirty(false);
-                  },
-                );
-              }}
-            >
-              Save credentials
-            </Button>
-          </div>
+        <Card title="GitHub connection">
+          <GithubConnect
+            snapshot={snapshot}
+            onSnapshot={onSnapshot}
+            github={form.draft.github}
+            onGithub={(github) => form.update((config) => ({ ...config, github }))}
+            persist={async (github) => {
+              const saved = await saveConfig({ ...form.draft, github });
+              form.setDirty(false);
+              return saved;
+            }}
+          />
         </Card>
       </div>
       <Card title="MINIRUNNER_STATE">

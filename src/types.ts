@@ -54,6 +54,7 @@ export interface AppConfig {
     offline_timeout_sec: number;
   };
   providers: Provider[];
+  onboarding_completed: boolean;
 }
 
 export interface HistoryPoint {
@@ -116,6 +117,73 @@ export interface CredentialStatus {
   auth_mode: string;
   pat_configured: boolean;
   app_key_configured: boolean;
+}
+
+export interface LaunchAgentStatus {
+  supported: boolean;
+  plist_present: boolean;
+  loaded: boolean;
+  label: string;
+  plist_path: string;
+  detail: string;
+}
+
+export interface ManifestProgress {
+  stage: string;
+  detail: string;
+}
+
+export interface ManifestFlowResult {
+  app_id: string;
+  slug: string;
+  html_url: string;
+  install_url: string;
+  pem_stored: boolean;
+  snapshot: Snapshot;
+}
+
+export interface InstallationDetection {
+  installation_id: string;
+  account_login: string;
+  target_type: string;
+  exact: boolean;
+  snapshot: Snapshot;
+}
+
+export interface PermissionCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface ConnectionReport {
+  auth_ok: boolean;
+  private_ok: boolean;
+  rejected_public: boolean;
+  runners_ok: boolean;
+  variables_ok: boolean;
+  target: string;
+  scope: string;
+  auth_mode: string;
+  checks: PermissionCheck[];
+  summary: string;
+}
+
+export interface StatusCard {
+  id: string;
+  title: string;
+  health: "ok" | "warn" | "bad" | string;
+  detail: string;
+}
+
+export interface EnvironmentReport {
+  os_name: string;
+  os_version: string;
+  ram_gb: number;
+  disk_free_gb: number;
+  disk_total_gb: number;
+  cards: StatusCard[];
+  tips: string[];
 }
 
 export interface Snapshot {

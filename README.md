@@ -57,7 +57,9 @@ npm run tauri build -- --target aarch64-apple-darwin --bundles dmg
 
 `npm run dev` opens the dashboard in a browser with a live preview and no Rust process. `cargo test` runs the core only, including on Linux, and does not need GTK or WebKit. `cargo check -p minirunner` compiles the tray shell. On Linux that needs the Tauri system packages (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`).
 
-Keep the app alive across crashes with the LaunchAgent:
+The setup wizard and the Overview tab register a LaunchAgent for you. The toggle writes `~/Library/LaunchAgents/com.minirunner.app.plist` with `KeepAlive`, `RunAtLoad`, and a 5 second `ThrottleInterval`, then runs `launchctl bootstrap`. Turning it off boots the job out and deletes the plist. `onboarding_completed` stays false until that wizard finishes. Older config files that omit the key still load.
+
+The same plist can be installed by hand:
 
 ```bash
 cp resources/com.minirunner.app.plist ~/Library/LaunchAgents/
@@ -105,7 +107,9 @@ npm run tauri build -- --target aarch64-apple-darwin --bundles dmg
 
 `npm run dev`는 Rust 없이 브라우저에서 대시보드 미리보기를 엽니다. `cargo test`는 핵심 크레이트만 돌며 Linux에서 GTK/WebKit이 필요 없습니다. `cargo check -p minirunner`는 트레이 셸을 컴파일합니다. Linux에서는 Tauri 시스템 패키지(`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`)가 필요합니다.
 
-크래시 후 다시 띄우려면 LaunchAgent를 등록합니다.
+초기 설정 마법사와 Overview의 자동 재시작 토글이 LaunchAgent를 등록합니다. `KeepAlive`, `RunAtLoad`, `ThrottleInterval` 5초가 들어 있는 `~/Library/LaunchAgents/com.minirunner.app.plist`를 쓰고 `launchctl bootstrap`까지 실행합니다. 끄면 bootout 후 plist를 지웁니다. `onboarding_completed`는 마법사를 끝내기 전에는 false입니다. 그 키가 없는 예전 설정 파일도 그대로 읽습니다.
+
+같은 plist를 손으로 넣으려면:
 
 ```bash
 cp resources/com.minirunner.app.plist ~/Library/LaunchAgents/

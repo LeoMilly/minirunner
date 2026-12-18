@@ -1,4 +1,15 @@
-import type { AppConfig, Snapshot, WorkerView } from "../types";
+import type {
+  AppConfig,
+  ConnectionReport,
+  EnvironmentReport,
+  InstallationDetection,
+  LaunchAgentStatus,
+  ManifestFlowResult,
+  ManifestProgress,
+  Scope,
+  Snapshot,
+  WorkerView,
+} from "../types";
 import { routeYaml, stateJson } from "./yaml";
 
 const NOW = 1_765_000_000;
@@ -54,6 +65,7 @@ function config(): AppConfig {
         monthly_cap_percent: null,
       },
     ],
+    onboarding_completed: false,
   };
 }
 
@@ -384,6 +396,231 @@ export function previewDeleteSecret(account: string): Snapshot {
   if (account === "github_pat") state.credentials.pat_configured = false;
   if (account === "github_app_private_key") state.credentials.app_key_configured = false;
   return structuredClone(state);
+}
+
+let launchAgent: LaunchAgentStatus = {
+  supported: true,
+  plist_present: false,
+  loaded: false,
+  label: "com.minirunner.app",
+  plist_path: "/Users/mini/Library/LaunchAgents/com.minirunner.app.plist",
+  detail: "Auto-restart is off.",
+};
+
+let dockerStarted = false;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+export function previewLaunchAgentStatus(): LaunchAgentStatus {
+  return structuredClone(launchAgent);
+}
+
+export function previewSetLaunchAgent(enabled: boolean): LaunchAgentStatus {
+  launchAgent = {
+    ...launchAgent,
+    supported: true,
+    plist_present: enabled,
+    loaded: enabled,
+    detail: enabled
+      ? "KeepAlive is loaded and will relaunch MiniRunner."
+      : "Auto-restart is off.",
+  };
+  return structuredClone(launchAgent);
+}
+
+export async function previewEnvironment(recheck = false): Promise<EnvironmentReport> {
+  if (recheck) dockerStarted = true;
+  const dockerRunning = dockerStarted;
+  const cards: EnvironmentReport["cards"] = [
+    { id: "os", title: "Operating system", health: "ok", detail: "macos 15.2" },
+    { id: "ram", title: "Memory", health: "ok", detail: "16.0 GB" },
+    {
+      id: "disk",
+      title: "Disk",
+      health: state.disk_free_gb >= 25 ? "ok" : "warn",
+      detail: `${state.disk_free_gb.toFixed(1)} GB free of ${state.disk_total_gb.toFixed(0)} GB`,
+    },
+    {
+      id: "docker",
+      title: "Docker",
+      health: dockerRunning ? "ok" : "warn",
+      detail: dockerRunning ? "Docker 27.3 is running" : "Docker is installed but not running",
+    },
+    {
+      id: "orbstack",
+      title: "OrbStack",
+      health: dockerRunning ? "ok" : "warn",
+      detail: dockerRunning
+        ? "OrbStack is not installed. Another container runtime is already running."
+        : "OrbStack is not installed",
+    },
+  ];
+  const tips = dockerRunning
+    ? []
+    : ["Start Docker Desktop or OrbStack, then check again. The daemon is installed but not running."];
+  return {
+    os_name: "macos",
+    os_version: "15.2",
+    ram_gb: 16,
+    disk_free_gb: state.disk_free_gb,
+    disk_total_gb: state.disk_total_gb,
+    cards,
+    tips,
+  };
+}
+
+function targetError(scope: Scope, target: string): string | null {
+  const value = target.trim();
+  if (!value) return "github.target is required";
+  const login = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+  if (scope === "org") {
+    if (value.includes("/")) return "An organization target has no slash.";
+    if (!login.test(value)) return "That is not a GitHub organization login.";
+    return null;
+  }
+  const [owner, repo, extra] = value.split("/");
+  if (!owner || !repo || extra !== undefined || !login.test(owner)) {
+    return "A repository target must look like owner/repo.";
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(repo)) {
+    return "That repository name is not valid.";
+  }
+  return null;
+}
+
+export async function previewManifest(
+  scope: Scope,
+  target: string,
+  onProgress?: (progress: ManifestProgress) => void,
+): Promise<ManifestFlowResult> {
+  const error = targetError(scope, target);
+  if (error) throw new Error(error);
+  onProgress?.({
+    stage: "opening",
+    detail: "Opening the GitHub App manifest in your browser.",
+  });
+  await delay(350);
+  onProgress?.({
+    stage: "waiting",
+    detail: "Waiting for GitHub to redirect back to this Mac.",
+  });
+  await delay(450);
+  onProgress?.({
+    stage: "exchanging",
+    detail: "Exchanging the manifest code for the app id and private key.",
+  });
+  await delay(350);
+  state.config.github.scope = scope;
+  state.config.github.target = target.trim();
+  state.config.github.auth_mode = "github_app";
+  state.config.github.app_id = "123456";
+  state.config.github.private_repos_only = true;
+  state.credentials.auth_mode = "github_app";
+  state.credentials.app_key_configured = true;
+  state.last_error = null;
+  refreshDerived(state);
+  onProgress?.({
+    stage: "saved",
+    detail: "Saved app id 123456. The private key is in the Keychain.",
+  });
+  await delay(250);
+  const installUrl = "https://github.com/apps/minirunner-preview/installations/new";
+  onProgress?.({
+    stage: "install",
+    detail: `Install the app on the private target: ${installUrl}`,
+  });
+  return {
+    app_id: "123456",
+    slug: "minirunner-preview",
+    html_url: "https://github.com/apps/minirunner-preview",
+    install_url: installUrl,
+    pem_stored: true,
+    snapshot: structuredClone(state),
+  };
+}
+
+export function previewDetectInstallation(): InstallationDetection {
+  if (!state.credentials.app_key_configured || !state.config.github.app_id.trim()) {
+    throw new Error("Create the GitHub App before detecting an installation.");
+  }
+  const login =
+    state.config.github.scope === "repo"
+      ? state.config.github.target.split("/")[0]
+      : state.config.github.target;
+  state.config.github.installation_id = "424242";
+  state.last_error = null;
+  refreshDerived(state);
+  return {
+    installation_id: "424242",
+    account_login: login,
+    target_type: state.config.github.scope === "org" ? "Organization" : "User",
+    exact: true,
+    snapshot: structuredClone(state),
+  };
+}
+
+export function previewConnectionTest(): ConnectionReport {
+  const github = state.config.github;
+  const authed =
+    github.auth_mode === "pat"
+      ? state.credentials.pat_configured
+      : state.credentials.app_key_configured && github.app_id.trim() !== "";
+  const repoName = github.scope === "repo" ? (github.target.split("/")[1] ?? "") : "";
+  const rejected = github.scope === "repo" && /public/i.test(repoName);
+  const placeholder = github.target.trim() === "" || github.target === "your-org-or-repo";
+  const privateOk = authed && !rejected && !placeholder;
+  const runnersOk =
+    privateOk && (github.auth_mode === "pat" || github.installation_id.trim() !== "");
+  const variablesOk = runnersOk;
+  const authDetail = authed
+    ? "HTTP 200"
+    : github.auth_mode === "pat"
+      ? "GitHub PAT is not in the Keychain"
+      : "GitHub App private key is not in the Keychain";
+  const privateDetail = rejected
+    ? "Public repositories are rejected. MiniRunner only serves private repositories."
+    : placeholder
+      ? "Replace your-org-or-repo with the real organization or owner/repo."
+      : privateOk
+        ? github.scope === "org"
+          ? "Organization is visible to this credential. The route job still refuses public repositories."
+          : "Repository is private."
+        : "The target could not be checked.";
+  const runnerDetail = runnersOk
+    ? "HTTP 200"
+    : rejected
+      ? "Skipped because the repository is public."
+      : !authed || placeholder
+        ? "not checked"
+        : "Install the app and detect the installation id.";
+  const summary = !authed
+    ? "GitHub credentials were rejected."
+    : rejected
+      ? "This target is public. MiniRunner only serves private repositories."
+      : privateOk && runnersOk && variablesOk
+        ? "Authenticated, the target is private, and runner and variable access both succeeded."
+        : "Some GitHub checks failed.";
+  return {
+    auth_ok: authed,
+    private_ok: privateOk,
+    rejected_public: rejected,
+    runners_ok: runnersOk,
+    variables_ok: variablesOk,
+    target: github.target,
+    scope: github.scope,
+    auth_mode: github.auth_mode,
+    checks: [
+      { name: "Authentication", ok: authed, detail: authDetail },
+      { name: "Private target", ok: privateOk && !rejected, detail: privateDetail },
+      { name: "Runner access", ok: runnersOk, detail: runnerDetail },
+      { name: "Variables access", ok: variablesOk, detail: variablesOk ? "HTTP 200" : runnerDetail },
+    ],
+    summary,
+  };
 }
 
 function idleWorker(): WorkerView {

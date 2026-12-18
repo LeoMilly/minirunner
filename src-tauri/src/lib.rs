@@ -29,6 +29,14 @@ use tauri::{
 
 type Fleet = Engine<CommandSpawner, JitQueue>;
 
+#[macro_use]
+mod commands_setup;
+
+use commands_setup::{
+    check_environment, detect_github_installation, launch_agent_status, set_launch_agent,
+    start_github_manifest_flow, test_github_connection,
+};
+
 struct CachedToken {
     value: String,
     expires: u64,
@@ -71,7 +79,13 @@ pub fn run() {
             sync_now,
             restart_worker,
             evict_cache,
-            cleanup_cache
+            cleanup_cache,
+            launch_agent_status,
+            set_launch_agent,
+            check_environment,
+            start_github_manifest_flow,
+            detect_github_installation,
+            test_github_connection
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -238,6 +252,14 @@ fn with_fleet<T>(app: &AppHandle, body: impl FnOnce(&mut Fleet) -> T) -> Result<
     let fleet = app.state::<AppState>().engine.clone();
     let mut fleet = fleet.lock().map_err(|err| err.to_string())?;
     Ok(body(&mut fleet))
+}
+
+pub(crate) fn clear_cached_token(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut cache) = state.token.lock() {
+            *cache = None;
+        }
+    }
 }
 
 fn refresh_flags(app: &AppHandle) {
@@ -625,17 +647,21 @@ fn snapshot(app: AppHandle) -> Result<Snapshot, String> {
     with_fleet(&app, |engine| engine.snapshot())
 }
 
-#[tauri::command]
-async fn save_config(app: AppHandle, config: Config) -> Result<Snapshot, String> {
+pub(crate) async fn persist_config(app: &AppHandle, config: Config) -> Result<Snapshot, String> {
     config.validate().map_err(|err| err.to_string())?;
     let path = app.state::<AppState>().config_path.clone();
     config.save_to_path(&path).map_err(|err| err.to_string())?;
-    let planned = with_fleet(&app, |engine| {
+    let planned = with_fleet(app, |engine| {
         engine.apply_config(config).map_err(|err| err.to_string())?;
         Ok::<_, String>(engine.sync_payload(now_unix()))
     })??;
-    publish(&app, planned.0, planned.1).await;
-    with_fleet(&app, |engine| engine.snapshot())
+    publish(app, planned.0, planned.1).await;
+    with_fleet(app, |engine| engine.snapshot())
+}
+
+#[tauri::command]
+async fn save_config(app: AppHandle, config: Config) -> Result<Snapshot, String> {
+    persist_config(&app, config).await
 }
 
 #[tauri::command]

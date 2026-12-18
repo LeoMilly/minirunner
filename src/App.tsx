@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getSnapshot, isTauri, listenSnapshot } from "./lib/api";
+import { OnboardingWizard } from "./setup";
 import { CacheTab, OverviewTab, RouterTab, WorkersTab } from "./tabs";
 import type { Snapshot, TabId } from "./types";
 
@@ -27,7 +28,9 @@ export default function App() {
     return stored === "light" || stored === "dark" || stored === "system" ? stored : "system";
   });
   const [error, setError] = useState<string | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
   const preview = !isTauri();
+  const showWizard = Boolean(snapshot && (!snapshot.config.onboarding_completed || wizardOpen));
 
   useEffect(() => {
     applyTheme(theme);
@@ -58,6 +61,17 @@ export default function App() {
       window.clearInterval(timer);
     };
   }, [preview]);
+
+  if (showWizard && snapshot) {
+    return (
+      <OnboardingWizard
+        snapshot={snapshot}
+        onSnapshot={setSnapshot}
+        canClose={snapshot.config.onboarding_completed}
+        onClose={() => setWizardOpen(false)}
+      />
+    );
+  }
 
   return (
     <div data-testid="app" className="flex h-full bg-[#ececee] text-zinc-900 dark:bg-[#0e0e10] dark:text-zinc-100">
@@ -97,6 +111,15 @@ export default function App() {
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="open-setup-wizard"
+              className="rounded-xl bg-zinc-100 px-3 py-2 text-sm dark:bg-zinc-800"
+              onClick={() => setWizardOpen(true)}
+            >
+              <span className="font-medium">Setup Wizard</span>
+              <span className="ml-2 text-zinc-500">초기 설정 다시 열기</span>
+            </button>
             <label className="text-xs text-zinc-500">
               Theme
               <select

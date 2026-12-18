@@ -21,6 +21,12 @@
     "allow-sync-now",
     "allow-restart-worker",
     "allow-evict-cache",
-    "allow-cleanup-cache"
+    "allow-cleanup-cache",
+    "allow-launch-agent-status",
+    "allow-set-launch-agent",
+    "allow-check-environment",
+    "allow-start-github-manifest-flow",
+    "allow-detect-github-installation",
+    "allow-test-github-connection"
   ]
 }

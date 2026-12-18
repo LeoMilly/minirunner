@@ -12,6 +12,12 @@ fn main() {
             "restart_worker",
             "evict_cache",
             "cleanup_cache",
+            "launch_agent_status",
+            "set_launch_agent",
+            "check_environment",
+            "start_github_manifest_flow",
+            "detect_github_installation",
+            "test_github_connection",
         ]),
     ))
     .expect("failed to run tauri-build");

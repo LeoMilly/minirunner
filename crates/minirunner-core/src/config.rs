@@ -255,6 +255,9 @@ pub struct Config {
     pub cache: CacheConfig,
     pub router: RouterConfig,
     pub providers: Vec<Provider>,
+    /// Stays false until the first-run wizard finishes. Older files omit it.
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for GithubConfig {
@@ -340,6 +343,7 @@ impl Default for Config {
             scaling: ScalingConfig::default(),
             cache: CacheConfig::default(),
             router: RouterConfig::default(),
+            onboarding_completed: false,
             providers: vec![
                 Provider {
                     name: "Mac mini".into(),
@@ -702,6 +706,26 @@ fn collect_secret_keys(value: &toml::Value, path: &str, found: &mut Vec<String>)
     }
 }
 
+pub fn parse_scope(value: &str) -> Result<Scope, ConfigError> {
+    match value.trim() {
+        "repo" => Ok(Scope::Repo),
+        "org" => Ok(Scope::Org),
+        _ => Err(ConfigError::Invalid(
+            "github.scope must be \"repo\" or \"org\"".into(),
+        )),
+    }
+}
+
+pub fn github_target_error(scope: Scope, target: &str) -> Option<String> {
+    let mut errors = Vec::new();
+    validate_target(scope, target, &mut errors);
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("\n"))
+    }
+}
+
 fn validate_target(scope: Scope, target: &str, errors: &mut Vec<String>) {
     let target = target.trim();
     if target.is_empty() {
@@ -978,6 +1002,22 @@ mod tests {
         assert!(yaml.contains("OFFLINE_TIMEOUT_SEC: \"180\""));
         assert!(yaml.contains("minirunner-macos"));
         assert!(yaml.contains("ubuntu-24.04"));
+    }
+
+    #[test]
+    fn onboarding_flag_is_false_until_the_wizard_finishes_and_old_files_load() {
+        let parsed = Config::parse(EXAMPLE_TOML).unwrap();
+        assert!(!EXAMPLE_TOML.contains("onboarding_completed"));
+        assert!(!parsed.onboarding_completed);
+        assert_eq!(parsed, Config::default());
+
+        let mut finished = Config::default();
+        finished.onboarding_completed = true;
+        let text = finished.to_toml().unwrap();
+        assert!(text.contains("onboarding_completed = true"));
+        let again = Config::parse(&text).unwrap();
+        assert!(again.onboarding_completed);
+        again.validate().unwrap();
     }
 
     #[test]

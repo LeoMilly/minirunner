@@ -1,0 +1,581 @@
+//! Pure checks for the GitHub connection test and the first-run environment
+//! screen. The Tauri shell collects HTTP status codes and host facts. These
+//! functions decide what the dashboard should show.
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{AuthMode, GithubConfig, Scope};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionEvidence {
+    pub auth_status: u16,
+    pub auth_detail: String,
+    pub target_status: u16,
+    pub target_private: Option<bool>,
+    pub target_detail: String,
+    pub runners_status: u16,
+    pub runners_detail: String,
+    pub variables_status: u16,
+    pub variables_detail: String,
+}
+
+impl ConnectionEvidence {
+    pub fn auth_failed(detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        Self {
+            auth_status: 0,
+            auth_detail: detail,
+            target_status: 0,
+            target_private: None,
+            target_detail: "not checked".into(),
+            runners_status: 0,
+            runners_detail: "not checked".into(),
+            variables_status: 0,
+            variables_detail: "not checked".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionReport {
+    pub auth_ok: bool,
+    pub private_ok: bool,
+    pub rejected_public: bool,
+    pub runners_ok: bool,
+    pub variables_ok: bool,
+    pub target: String,
+    pub scope: String,
+    pub auth_mode: String,
+    pub checks: Vec<PermissionCheck>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvironmentProbe {
+    pub os_name: String,
+    pub os_version: String,
+    pub ram_gb: f64,
+    pub disk_free_gb: f64,
+    pub disk_total_gb: f64,
+    pub docker_installed: bool,
+    pub docker_running: bool,
+    pub docker_detail: String,
+    pub orbstack_installed: bool,
+    pub orbstack_running: bool,
+    pub orbstack_detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatusCard {
+    pub id: String,
+    pub title: String,
+    pub health: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentReport {
+    pub os_name: String,
+    pub os_version: String,
+    pub ram_gb: f64,
+    pub disk_free_gb: f64,
+    pub disk_total_gb: f64,
+    pub cards: Vec<StatusCard>,
+    pub tips: Vec<String>,
+}
+
+pub fn visibility_url(scope: Scope, target: &str) -> String {
+    match scope {
+        Scope::Org => format!("https://api.github.com/orgs/{target}"),
+        Scope::Repo => format!("https://api.github.com/repos/{target}"),
+    }
+}
+
+pub fn runners_probe_url(scope: Scope, target: &str) -> String {
+    match scope {
+        Scope::Org => format!("https://api.github.com/orgs/{target}/actions/runners?per_page=1"),
+        Scope::Repo => format!("https://api.github.com/repos/{target}/actions/runners?per_page=1"),
+    }
+}
+
+pub fn variables_probe_url(scope: Scope, target: &str) -> String {
+    crate::github::variables_collection_url(scope, target)
+}
+
+pub fn private_flag(body: &str) -> Option<bool> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value.get("private")?.as_bool()
+}
+
+pub fn http_detail(status: u16, body: &str) -> String {
+    if (200..300).contains(&status) {
+        return format!("HTTP {status}");
+    }
+    let trimmed: String = body
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(160)
+        .collect();
+    if trimmed.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status} {trimmed}")
+    }
+}
+
+fn successful(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+pub fn assess_connection(github: &GithubConfig, evidence: &ConnectionEvidence) -> ConnectionReport {
+    let auth_ok = successful(evidence.auth_status);
+    let rejected_public = evidence.target_private == Some(false);
+    let private_ok = match github.scope {
+        Scope::Repo => successful(evidence.target_status) && evidence.target_private == Some(true),
+        Scope::Org => successful(evidence.target_status) && !rejected_public,
+    };
+    let runners_ok = successful(evidence.runners_status);
+    let variables_ok = successful(evidence.variables_status);
+    let private_detail = if rejected_public {
+        "Public repositories are rejected. MiniRunner only serves private repositories.".into()
+    } else if private_ok && github.scope == Scope::Repo {
+        "Repository is private.".into()
+    } else if private_ok {
+        "Organization is visible to this credential. The route job still refuses public repositories.".into()
+    } else {
+        evidence.target_detail.clone()
+    };
+    let summary = if !auth_ok {
+        "GitHub credentials were rejected.".into()
+    } else if rejected_public {
+        "This target is public. MiniRunner only serves private repositories.".into()
+    } else if auth_ok && private_ok && runners_ok && variables_ok {
+        "Authenticated, the target is private, and runner and variable access both succeeded."
+            .into()
+    } else {
+        "Some GitHub checks failed.".into()
+    };
+    ConnectionReport {
+        auth_ok,
+        private_ok,
+        rejected_public,
+        runners_ok,
+        variables_ok,
+        target: github.target.clone(),
+        scope: match github.scope {
+            Scope::Repo => "repo",
+            Scope::Org => "org",
+        }
+        .into(),
+        auth_mode: match github.auth_mode {
+            AuthMode::GithubApp => "github_app",
+            AuthMode::Pat => "pat",
+        }
+        .into(),
+        checks: vec![
+            PermissionCheck {
+                name: "Authentication".into(),
+                ok: auth_ok,
+                detail: evidence.auth_detail.clone(),
+            },
+            PermissionCheck {
+                name: "Private target".into(),
+                ok: private_ok && !rejected_public,
+                detail: private_detail,
+            },
+            PermissionCheck {
+                name: "Runner access".into(),
+                ok: runners_ok,
+                detail: evidence.runners_detail.clone(),
+            },
+            PermissionCheck {
+                name: "Variables access".into(),
+                ok: variables_ok,
+                detail: evidence.variables_detail.clone(),
+            },
+        ],
+        summary,
+    }
+}
+
+pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
+    let mut tips = Vec::new();
+    let runtime_ready = probe.docker_running || probe.orbstack_running;
+    let os_health = if probe.os_name == "macos" {
+        "ok"
+    } else {
+        "warn"
+    };
+    let os_detail = if probe.os_version.trim().is_empty() {
+        format!("{} unknown", probe.os_name)
+    } else {
+        format!("{} {}", probe.os_name, probe.os_version)
+    };
+    if probe.os_name != "macos" {
+        tips.push(
+            "Auto-restart KeepAlive is available on macOS. The rest of the dashboard still works here."
+                .into(),
+        );
+    }
+
+    let (ram_health, ram_detail) = if probe.ram_gb >= 16.0 {
+        ("ok", format!("{:.1} GB", probe.ram_gb))
+    } else if probe.ram_gb >= 8.0 {
+        tips.push(
+            "This machine has under 16 GB of RAM. Keep container memory times concurrency inside the free RAM."
+                .into(),
+        );
+        (
+            "warn",
+            format!("{:.1} GB, under the 16 GB recommendation", probe.ram_gb),
+        )
+    } else {
+        tips.push("RAM is under 8 GB. Use one small worker.".into());
+        ("bad", format!("{:.1} GB", probe.ram_gb))
+    };
+
+    let (disk_health, disk_detail) = if probe.disk_free_gb >= 25.0 {
+        (
+            "ok",
+            format!(
+                "{:.1} GB free of {:.1} GB",
+                probe.disk_free_gb, probe.disk_total_gb
+            ),
+        )
+    } else if probe.disk_free_gb >= 12.0 {
+        tips.push("Free disk is under the 25 GB cache watermark. Cleanup will run sooner.".into());
+        (
+            "warn",
+            format!(
+                "{:.1} GB free of {:.1} GB",
+                probe.disk_free_gb, probe.disk_total_gb
+            ),
+        )
+    } else {
+        tips.push(
+            "Free disk is under the 12 GB hard floor. MiniRunner will not start new workers until you free space."
+                .into(),
+        );
+        (
+            "bad",
+            format!(
+                "{:.1} GB free of {:.1} GB",
+                probe.disk_free_gb, probe.disk_total_gb
+            ),
+        )
+    };
+
+    let docker = runtime_card(
+        "docker",
+        "Docker",
+        probe.docker_installed,
+        probe.docker_running,
+        &probe.docker_detail,
+        runtime_ready,
+    );
+    let orbstack = runtime_card(
+        "orbstack",
+        "OrbStack",
+        probe.orbstack_installed,
+        probe.orbstack_running,
+        &probe.orbstack_detail,
+        runtime_ready,
+    );
+    if !runtime_ready {
+        if !probe.docker_installed && !probe.orbstack_installed {
+            tips.push(
+                "Install Docker Desktop or OrbStack, start it, then check again. Linux workers need one of them."
+                    .into(),
+            );
+        } else {
+            tips.push(
+                "Start Docker Desktop or OrbStack, then check again. The daemon is installed but not running."
+                    .into(),
+            );
+        }
+    }
+
+    EnvironmentReport {
+        os_name: probe.os_name.clone(),
+        os_version: probe.os_version.clone(),
+        ram_gb: probe.ram_gb,
+        disk_free_gb: probe.disk_free_gb,
+        disk_total_gb: probe.disk_total_gb,
+        cards: vec![
+            StatusCard {
+                id: "os".into(),
+                title: "Operating system".into(),
+                health: os_health.into(),
+                detail: os_detail,
+            },
+            StatusCard {
+                id: "ram".into(),
+                title: "Memory".into(),
+                health: ram_health.into(),
+                detail: ram_detail,
+            },
+            StatusCard {
+                id: "disk".into(),
+                title: "Disk".into(),
+                health: disk_health.into(),
+                detail: disk_detail,
+            },
+            docker,
+            orbstack,
+        ],
+        tips,
+    }
+}
+
+fn runtime_card(
+    id: &str,
+    title: &str,
+    installed: bool,
+    running: bool,
+    detail: &str,
+    other_runtime_ready: bool,
+) -> StatusCard {
+    let (health, fallback) = if running {
+        ("ok", format!("{title} is running"))
+    } else if installed {
+        ("warn", format!("{title} is installed but not running"))
+    } else if other_runtime_ready {
+        (
+            "ok",
+            format!("{title} is not installed. Another container runtime is already running."),
+        )
+    } else {
+        ("warn", format!("{title} is not installed"))
+    };
+    StatusCard {
+        id: id.into(),
+        title: title.into(),
+        health: health.into(),
+        detail: if detail.trim().is_empty() {
+            fallback
+        } else {
+            detail.to_string()
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn github() -> GithubConfig {
+        let mut config = Config::default();
+        config.github.scope = Scope::Repo;
+        config.github.target = "acme/private-web".into();
+        config.github.auth_mode = AuthMode::GithubApp;
+        config.github
+    }
+
+    fn evidence_ok() -> ConnectionEvidence {
+        ConnectionEvidence {
+            auth_status: 200,
+            auth_detail: "HTTP 200".into(),
+            target_status: 200,
+            target_private: Some(true),
+            target_detail: "HTTP 200".into(),
+            runners_status: 200,
+            runners_detail: "HTTP 200".into(),
+            variables_status: 200,
+            variables_detail: "HTTP 200".into(),
+        }
+    }
+
+    #[test]
+    fn private_repo_with_runner_and_variable_access_passes() {
+        let report = assess_connection(&github(), &evidence_ok());
+        assert!(report.auth_ok);
+        assert!(report.private_ok);
+        assert!(!report.rejected_public);
+        assert!(report.runners_ok);
+        assert!(report.variables_ok);
+        assert_eq!(report.checks.len(), 4);
+        assert!(report.checks.iter().all(|check| check.ok));
+        assert!(report.summary.contains("succeeded"));
+        assert_eq!(private_flag(r#"{"private":true}"#), Some(true));
+        assert_eq!(private_flag(r#"{"private":false}"#), Some(false));
+        assert_eq!(private_flag("{}"), None);
+    }
+
+    #[test]
+    fn public_repositories_are_rejected() {
+        let mut evidence = evidence_ok();
+        evidence.target_private = Some(false);
+        let report = assess_connection(&github(), &evidence);
+        assert!(report.auth_ok);
+        assert!(!report.private_ok);
+        assert!(report.rejected_public);
+        assert!(report.summary.contains("public"));
+        let private = report
+            .checks
+            .iter()
+            .find(|check| check.name == "Private target")
+            .unwrap();
+        assert!(!private.ok);
+        assert!(private.detail.contains("rejected"));
+    }
+
+    #[test]
+    fn failed_auth_and_missing_permissions_are_separate_checks() {
+        let mut evidence = evidence_ok();
+        evidence.auth_status = 401;
+        evidence.auth_detail = "HTTP 401".into();
+        let report = assess_connection(&github(), &evidence);
+        assert!(!report.auth_ok);
+        assert!(report.summary.contains("rejected"));
+
+        evidence = evidence_ok();
+        evidence.runners_status = 403;
+        evidence.runners_detail = "HTTP 403".into();
+        evidence.variables_status = 404;
+        evidence.variables_detail = "HTTP 404".into();
+        let report = assess_connection(&github(), &evidence);
+        assert!(report.auth_ok);
+        assert!(report.private_ok);
+        assert!(!report.runners_ok);
+        assert!(!report.variables_ok);
+        assert!(report.summary.contains("failed"));
+
+        let failed = ConnectionEvidence::auth_failed("GitHub PAT is not in the Keychain");
+        let report = assess_connection(&github(), &failed);
+        assert!(!report.auth_ok);
+        assert!(!report.private_ok);
+        assert_eq!(report.checks[0].detail, "GitHub PAT is not in the Keychain");
+    }
+
+    #[test]
+    fn organization_without_a_private_flag_is_accepted_when_visible() {
+        let mut github = github();
+        github.scope = Scope::Org;
+        github.target = "acme".into();
+        let mut evidence = evidence_ok();
+        evidence.target_private = None;
+        let report = assess_connection(&github, &evidence);
+        assert!(report.private_ok);
+        assert!(!report.rejected_public);
+        assert!(report.checks[1].detail.contains("Organization is visible"));
+
+        evidence.target_private = Some(false);
+        let report = assess_connection(&github, &evidence);
+        assert!(report.rejected_public);
+        assert!(!report.private_ok);
+    }
+
+    #[test]
+    fn environment_cards_follow_ram_disk_and_container_runtime() {
+        let ready = assess_environment(&EnvironmentProbe {
+            os_name: "macos".into(),
+            os_version: "15.2".into(),
+            ram_gb: 16.0,
+            disk_free_gb: 40.0,
+            disk_total_gb: 256.0,
+            docker_installed: true,
+            docker_running: true,
+            docker_detail: "Docker 27.3 is running".into(),
+            orbstack_installed: false,
+            orbstack_running: false,
+            orbstack_detail: String::new(),
+        });
+        assert!(ready
+            .cards
+            .iter()
+            .any(|card| card.id == "docker" && card.health == "ok"));
+        assert!(ready.tips.is_empty());
+        assert!(ready
+            .cards
+            .iter()
+            .any(|card| card.id == "orbstack" && card.health == "ok"));
+
+        let stopped = assess_environment(&EnvironmentProbe {
+            os_name: "macos".into(),
+            os_version: "15.2".into(),
+            ram_gb: 16.0,
+            disk_free_gb: 40.0,
+            disk_total_gb: 256.0,
+            docker_installed: true,
+            docker_running: false,
+            docker_detail: String::new(),
+            orbstack_installed: false,
+            orbstack_running: false,
+            orbstack_detail: String::new(),
+        });
+        assert!(stopped
+            .cards
+            .iter()
+            .any(|card| card.id == "docker" && card.health == "warn"));
+        assert!(stopped
+            .tips
+            .iter()
+            .any(|tip| tip.contains("installed but not running")));
+
+        let missing = assess_environment(&EnvironmentProbe {
+            os_name: "linux".into(),
+            os_version: "6.8".into(),
+            ram_gb: 7.5,
+            disk_free_gb: 10.0,
+            disk_total_gb: 40.0,
+            docker_installed: false,
+            docker_running: false,
+            docker_detail: String::new(),
+            orbstack_installed: false,
+            orbstack_running: false,
+            orbstack_detail: String::new(),
+        });
+        assert!(missing
+            .cards
+            .iter()
+            .any(|card| card.id == "ram" && card.health == "bad"));
+        assert!(missing
+            .cards
+            .iter()
+            .any(|card| card.id == "disk" && card.health == "bad"));
+        assert!(missing
+            .cards
+            .iter()
+            .any(|card| card.id == "os" && card.health == "warn"));
+        assert!(missing
+            .tips
+            .iter()
+            .any(|tip| tip.contains("Install Docker Desktop")));
+        assert!(missing.tips.iter().any(|tip| tip.contains("12 GB")));
+        assert!(missing.tips.iter().any(|tip| tip.contains("macOS")));
+
+        let tight = assess_environment(&EnvironmentProbe {
+            os_name: "macos".into(),
+            os_version: "14.0".into(),
+            ram_gb: 12.0,
+            disk_free_gb: 18.0,
+            disk_total_gb: 256.0,
+            docker_installed: false,
+            docker_running: false,
+            docker_detail: String::new(),
+            orbstack_installed: true,
+            orbstack_running: true,
+            orbstack_detail: "OrbStack is running".into(),
+        });
+        assert!(tight
+            .cards
+            .iter()
+            .any(|card| card.id == "ram" && card.health == "warn"));
+        assert!(tight
+            .cards
+            .iter()
+            .any(|card| card.id == "disk" && card.health == "warn"));
+        assert!(tight
+            .tips
+            .iter()
+            .all(|tip| !tip.contains("Docker Desktop or OrbStack, start")));
+    }
+}

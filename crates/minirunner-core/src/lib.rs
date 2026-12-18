@@ -3,8 +3,11 @@
 
 pub mod cache;
 pub mod config;
+pub mod connect;
 pub mod engine;
 pub mod github;
+pub mod launchd;
+pub mod manifest;
 pub mod monitor;
 pub mod router;
 pub mod runner;

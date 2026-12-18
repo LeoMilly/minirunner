@@ -282,6 +282,12 @@ fn parse_free_percentage(lower: &str) -> Option<f64> {
     number.parse().ok()
 }
 
+pub fn total_memory_gb() -> f64 {
+    let mut system = System::new();
+    system.refresh_memory();
+    system.total_memory() as f64 / 1_073_741_824.0
+}
+
 pub fn disk_usage_gb(path: &std::path::Path) -> Option<(f64, f64)> {
     let mut cursor = if path.as_os_str().is_empty() {
         std::path::PathBuf::from("/")
