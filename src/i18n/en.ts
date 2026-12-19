@@ -108,6 +108,7 @@ export const en = {
   includedMinutes: "GitHub included minutes",
   usageUnavailable: "Usage unavailable",
   minutes: "{used} / {included} min",
+  netCompute: "Actions compute after discounts",
   billingHint:
     "While usage stays under the GitHub Free cap, overflow uses that label. At the cap, the next label provider takes over. No third-party API key is required.",
   githubConnection: "GitHub connection",

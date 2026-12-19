@@ -1,0 +1,24 @@
+name: MiniRunner smoke
+on: workflow_dispatch
+permissions: {}
+jobs:
+  smoke:
+    if: github.event.repository.private
+    runs-on: [self-hosted, Linux, ARM64, minirunner-e2e]
+    timeout-minutes: 3
+    steps:
+      - name: Check the private runner and workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = ARM64
+          test "$(id -un)" = runner
+          test -d /opt/minirunner/claimed
+          repo="${GITHUB_REPOSITORY#*/}"
+          test "$GITHUB_WORKSPACE" = "/home/runner/_work/$repo/$repo"
+          echo "$RUNNER_NAME" > job-marker
+          echo "$RUNNER_NAME" > "$HOME/.npm/minirunner-e2e"
+          echo "Running on $RUNNER_NAME"
+          sleep 15
+          test -s job-marker

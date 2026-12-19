@@ -214,6 +214,7 @@ export interface Snapshot {
   distribution: JobDistribution;
   cache: CacheView;
   billing_percent: number | null;
+  billing_net_amount?: number | null;
   billing_used_minutes: number | null;
   billing_included_minutes: number | null;
   billing_note: string | null;

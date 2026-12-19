@@ -3,7 +3,7 @@ use minirunner_host::{collect_environment, install_colima, Host};
 
 pub fn help() {
     println!(
-        "MiniRunner\n\n  minirunner            open the menu bar UI\n  minirunner install    install and start Colima, no window\n  minirunner status     print environment and runner status\n  minirunner start      run the supervisor without a window\n"
+        "MiniRunner\n\n  minirunner            open the menu bar UI\n  minirunner install    install and start Colima, no window\n  minirunner status     print environment and runner status\n  minirunner start      run the supervisor without a window\n  minirunner stop       drain and stop the CLI supervisor\n"
     );
 }
 
@@ -35,11 +35,24 @@ pub fn status() {
     let root = minirunner_core::config::Config::load_or_default(&config_path)
         .map(|config| config.cache_root())
         .unwrap_or_else(|_| config_path.clone());
+    if let Ok(snapshot) = Host::open().and_then(|host| host.snapshot()) {
+        println!(
+            "{} busy, {} idle, {} available",
+            snapshot.active_slots, snapshot.idle_slots, snapshot.free_slots
+        );
+        if let Some(err) = snapshot.last_error {
+            eprintln!("{err}");
+        }
+    }
     let report = collect_environment(root);
     let memory = minirunner_core::monitor::memory_reading();
     println!(
         "{} {} · {:.1} GB RAM, {:.1} GB available · {:.1} GB disk free",
-        report.os_name, report.os_version, memory.total_gb, memory.available_gb, report.disk_free_gb
+        report.os_name,
+        report.os_version,
+        memory.total_gb,
+        memory.available_gb,
+        report.disk_free_gb
     );
     for card in &report.cards {
         println!("{}: {} ({})", card.title, card.health, card.detail);
@@ -64,10 +77,26 @@ pub fn start() {
         };
         println!("MiniRunner supervisor running. Ctrl-C to stop.");
         let supervise = host.clone();
-        let task = tokio::spawn(async move { supervise.supervise().await });
-        let _ = tokio::signal::ctrl_c().await;
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM");
+        let mut task = tokio::spawn(async move { supervise.supervise().await });
+        tokio::select! {
+            result=&mut task=>{if let Err(e)=result {eprintln!("{e}");}return;},
+            _=tokio::signal::ctrl_c()=>{},
+            _=term.recv()=>{},
+        }
         host.request_quit();
-        host.publish_offline().await;
         let _ = task.await;
     });
+}
+
+pub fn stop() {
+    let root = minirunner_core::config::default_work_root();
+    match std::fs::write(root.join("stop-request"), []) {
+        Ok(()) => println!("Requested CLI supervisor shutdown after running jobs finish."),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
 }

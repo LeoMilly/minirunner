@@ -7,8 +7,8 @@ use minirunner_core::secrets::ACCOUNT_PAT;
 use minirunner_host::{collect_environment, install_colima, Host};
 use rune::tok::{self, radius, space, type_};
 use rune::{
-    App, AppHandle, Cx, El, TextEdit, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col, row,
-    text, text_input,
+    col, row, text, text_input, App, AppHandle, Cx, El, TextEdit, Tray, TrayEvent, TrayIcon,
+    TrayItem, TraySpec, Tx,
 };
 
 struct Ui {
@@ -82,15 +82,10 @@ pub fn run() {
         refresh(ui);
     });
 
-    let supervisor = handle.clone();
-    std::thread::spawn(move || {
-        let host = {
-            // The UI state owns the host. Poll by opening a second handle is wrong.
-            // Start supervisor from the first snapshot path below.
-            None::<Arc<Host>>
-        };
-        let _ = (supervisor, host);
-    });
+    // The CLI owns the lifetime lock. A second UI launch simply reconnects.
+    if let Err(err) = start_daemon() {
+        eprintln!("MiniRunner daemon: {err}");
+    }
 
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
     let tray_app = app.handle();
@@ -130,18 +125,6 @@ pub fn run() {
         Err(err) => eprintln!("tray: {err}"),
     }
 
-    let poll = app.handle();
-    std::thread::spawn(move || {
-        let host = poll_host(&poll);
-        if let Some(host) = host {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("supervisor runtime");
-            runtime.block_on(host.supervise());
-        }
-    });
-
     let ticker = app.handle();
     let tray_tick = tray_slot.clone();
     std::thread::spawn(move || loop {
@@ -158,16 +141,20 @@ pub fn run() {
     app.run();
 }
 
-fn poll_host(handle: &AppHandle<Ui>) -> Option<Arc<Host>> {
-    let slot = Arc::new(Mutex::new(None));
-    let out = slot.clone();
-    handle.update(move |ui, _| {
-        if let Ok(mut guard) = out.lock() {
-            *guard = Some(ui.host.clone());
-        }
+fn start_daemon() -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut daemon = Command::new(std::env::current_exe()?)
+        .arg("start")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = daemon.wait();
     });
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    slot.lock().ok().and_then(|guard| guard.clone())
+    Ok(())
 }
 
 fn ticker_title(handle: &AppHandle<Ui>) -> String {
@@ -182,7 +169,9 @@ fn ticker_title(handle: &AppHandle<Ui>) -> String {
         }
     });
     std::thread::sleep(std::time::Duration::from_millis(20));
-    slot.lock().map(|guard| guard.clone()).unwrap_or_else(|_| "0/0".into())
+    slot.lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_else(|_| "0/0".into())
 }
 
 fn refresh(ui: &mut Ui) {
@@ -209,12 +198,7 @@ fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     } else {
         dashboard(s, t)
     };
-    col()
-        .key("root")
-        .w_full()
-        .h_full()
-        .fill(t.bg)
-        .child(body)
+    col().key("root").w_full().h_full().fill(t.bg).child(body)
 }
 
 fn wizard(s: &Ui, t: tok::Theme) -> El {
@@ -234,45 +218,83 @@ fn wizard(s: &Ui, t: tok::Theme) -> El {
     match s.step {
         1 => {
             page = page.child(
-                text("Linux workers use Colima on this Mac. The VM size follows this machine's RAM.")
-                    .font(type_::BODY)
-                    .color(t.text)
-                    .wrap(),
+                text(
+                    "Linux workers use Colima on this Mac. The VM size follows this machine's RAM.",
+                )
+                .font(type_::BODY)
+                .color(t.text)
+                .wrap(),
             );
             if let Some(report) = &s.environment {
                 for card in &report.cards {
                     page = page.child(
-                        text(format!("{} · {} · {}", card.title, card.health, card.detail))
-                            .font(type_::LABEL)
-                            .color(t.text),
+                        text(format!(
+                            "{} · {} · {}",
+                            card.title, card.health, card.detail
+                        ))
+                        .font(type_::LABEL)
+                        .color(t.text),
                     );
                 }
             }
-            page = page.child(button("install-colima", if s.busy { "Installing…" } else { "Install and start Colima" }, t, |ui, _| {
-                start_colima(ui);
-            }));
+            page = page.child(button(
+                "install-colima",
+                if s.busy {
+                    "Installing…"
+                } else {
+                    "Install and start Colima"
+                },
+                t,
+                |ui, _| {
+                    start_colima(ui);
+                },
+            ));
             if !s.colima_log.is_empty() {
-                page = page.child(text(s.colima_log.clone()).font(type_::LABEL).color(t.text).wrap());
+                page = page.child(
+                    text(s.colima_log.clone())
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .wrap(),
+                );
             }
         }
         2 => {
             page = page
-                .child(text("Private GitHub target").font(type_::LABEL).color(t.text))
+                .child(
+                    text("Private GitHub target")
+                        .font(type_::LABEL)
+                        .color(t.text),
+                )
                 .child(field("target", &s.target, t, |ui| &mut ui.target))
-                .child(text("GitHub PAT, stored in the Keychain").font(type_::LABEL).color(t.text))
+                .child(
+                    text("GitHub PAT, stored in the Keychain")
+                        .font(type_::LABEL)
+                        .color(t.text),
+                )
                 .child(field("pat", &s.pat, t, |ui| &mut ui.pat));
         }
         _ => {
             page = page
                 .child(text("Slots").font(type_::LABEL).color(t.text))
                 .child(field("slots", &s.slots, t, |ui| &mut ui.slots))
-                .child(text("Memory per slot (GB)").font(type_::LABEL).color(t.text))
+                .child(
+                    text("Memory per slot (GB)")
+                        .font(type_::LABEL)
+                        .color(t.text),
+                )
                 .child(field("memory", &s.memory, t, |ui| &mut ui.memory))
-                .child(button("finish", "Finish setup", t, |ui, _| finish_setup(ui)));
+                .child(button("finish", "Finish setup", t, |ui, _| {
+                    finish_setup(ui)
+                }));
         }
     }
     if !s.message.is_empty() {
-        page = page.child(text(s.message.clone()).font(type_::LABEL).color(t.text).wrap());
+        page = page.child(
+            text(s.message.clone())
+                .font(type_::LABEL)
+                .color(t.text)
+                .wrap(),
+        );
     }
     page.child(
         row()
@@ -300,37 +322,78 @@ fn dashboard(s: &Ui, t: tok::Theme) -> El {
             )
         })
         .unwrap_or_else(|| "Loading".into());
-    let mut main = col().grow(1.0).min_h(0.0).px(space::S6).py(space::S3).gap(space::S3);
+    let mut main = col()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(space::S6)
+        .py(space::S3)
+        .gap(space::S3);
     main = main.child(text(header).font(type_::TITLE).color(t.text));
     if let Some(snap) = snapshot {
         match s.tab {
             Tab::Overview => {
                 main = main
                     .child(metric("CPU", format!("{:.0}%", snap.cpu_percent), t))
-                    .child(metric("Memory", format!("{:.0}% · {}", snap.mem_used_percent, snap.mem_pressure), t))
-                    .child(metric("Disk", format!("{:.1} GB free", snap.disk_free_gb), t))
-                    .child(metric("Overflow", snap.overflow_label.clone(), t));
+                    .child(metric(
+                        "Memory",
+                        format!("{:.0}% · {}", snap.mem_used_percent, snap.mem_pressure),
+                        t,
+                    ))
+                    .child(metric(
+                        "Disk",
+                        format!("{:.1} GB free", snap.disk_free_gb),
+                        t,
+                    ))
+                    .child(metric("Overflow", snap.overflow_label.clone(), t))
+                    .child(metric(
+                        "Actions minutes this month",
+                        snap.billing_used_minutes
+                            .map(|m| format!("{m:.1}"))
+                            .unwrap_or_else(|| "Unavailable".into()),
+                        t,
+                    ))
+                    .child(metric(
+                        "Actions compute · net amount",
+                        snap.billing_net_amount
+                            .map(|v| format!("USD {v:.2}"))
+                            .unwrap_or_else(|| "Unavailable".into()),
+                        t,
+                    ));
             }
             Tab::Workers => {
                 for worker in &snap.workers {
-                    main = main.child(text(format!(
-                        "{} · {} · {} · {}",
-                        worker.id,
-                        worker.os,
-                        worker.status,
-                        worker.job_name.clone().unwrap_or_else(|| "idle".into())
-                    )).font(type_::BODY).color(t.text));
+                    main = main.child(
+                        text(format!(
+                            "{} · {} · {} · {}",
+                            worker.id,
+                            worker.os,
+                            worker.status,
+                            worker.job_name.clone().unwrap_or_else(|| "—".into())
+                        ))
+                        .font(type_::BODY)
+                        .color(t.text),
+                    );
                 }
             }
             Tab::Cache => {
-                main = main.child(text(format!(
-                    "{} entries · {} bytes",
-                    snap.cache.entries.len(),
-                    snap.cache.total_bytes
-                )).font(type_::BODY).color(t.text).wrap());
+                main = main.child(
+                    text(format!(
+                        "{} entries · {} bytes",
+                        snap.cache.entries.len(),
+                        snap.cache.total_bytes
+                    ))
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .wrap(),
+                );
             }
             Tab::Router => {
-                main = main.child(text(snap.route_yaml.clone()).font(type_::LABEL).color(t.text).wrap());
+                main = main.child(
+                    text(snap.route_yaml.clone())
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .wrap(),
+                );
             }
         }
         if let Some(error) = &snap.last_error {
@@ -351,10 +414,28 @@ fn dashboard(s: &Ui, t: tok::Theme) -> El {
                 .gap(space::S2)
                 .fill(t.card)
                 .child(text("MiniRunner").font(type_::TITLE).color(t.text))
-                .child(nav("overview", "Overview", s.tab == Tab::Overview, t, Tab::Overview))
-                .child(nav("workers", "Workers", s.tab == Tab::Workers, t, Tab::Workers))
+                .child(nav(
+                    "overview",
+                    "Overview",
+                    s.tab == Tab::Overview,
+                    t,
+                    Tab::Overview,
+                ))
+                .child(nav(
+                    "workers",
+                    "Workers",
+                    s.tab == Tab::Workers,
+                    t,
+                    Tab::Workers,
+                ))
                 .child(nav("cache", "Cache", s.tab == Tab::Cache, t, Tab::Cache))
-                .child(nav("router", "Router", s.tab == Tab::Router, t, Tab::Router))
+                .child(nav(
+                    "router",
+                    "Router",
+                    s.tab == Tab::Router,
+                    t,
+                    Tab::Router,
+                ))
                 .child(button("pause", "Pause or resume", t, |ui, _| {
                     if let Ok(snapshot) = ui.host.toggle_pause() {
                         ui.snapshot = Some(snapshot);
@@ -436,7 +517,10 @@ fn start_colima(ui: &mut Ui) {
         ui.busy = false;
         return;
     };
-    let root = ui.host.cache_root().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+    let root = ui
+        .host
+        .cache_root()
+        .unwrap_or_else(|_| std::path::PathBuf::from("/"));
     std::thread::spawn(move || {
         let result = install_colima(root);
         handle.update(move |ui, _| {
@@ -468,7 +552,11 @@ fn finish_setup(ui: &mut Ui) {
     config.github.auth_mode = minirunner_core::config::AuthMode::Pat;
     if let Ok(slots) = ui.slots.text.trim().parse::<u32>() {
         config.runners.max_concurrent = slots.max(1);
-        config.runners.max_idle = config.runners.max_idle.min(config.runners.max_concurrent).max(1);
+        config.runners.max_idle = config
+            .runners
+            .max_idle
+            .min(config.runners.max_concurrent)
+            .max(1);
     }
     if let Ok(memory) = ui.memory.text.trim().parse::<u32>() {
         config.runners.container_memory_gb = memory.max(1);
@@ -508,7 +596,11 @@ fn tray_menu(paused: bool) -> Vec<TrayItem> {
         },
         TrayItem::Action {
             id: "pause".into(),
-            label: if paused { "Resume".into() } else { "Pause".into() },
+            label: if paused {
+                "Resume".into()
+            } else {
+                "Pause".into()
+            },
             enabled: true,
         },
         TrayItem::Action {

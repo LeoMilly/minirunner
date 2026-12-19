@@ -300,7 +300,7 @@ pub fn scan_cache_dir(
     for category in categories {
         let category = category?;
         let category_path = category.path();
-        if !category_path.is_dir() {
+        if category_path.is_symlink() || !category_path.is_dir() {
             continue;
         }
         if category_path
@@ -313,6 +313,9 @@ pub fn scan_cache_dir(
         let mut saw_child = false;
         for child in children {
             let child = child?;
+            if child.path().is_symlink() {
+                continue;
+            }
             saw_child = true;
             records.push(record_for(&child.path(), locked_prefixes)?);
         }
@@ -349,6 +352,9 @@ fn directory_size(path: &Path) -> Result<u64, CacheError> {
     let mut total = 0;
     let mut stack = vec![path.to_path_buf()];
     while let Some(current) = stack.pop() {
+        if current.is_symlink() {
+            continue;
+        }
         if current.is_file() {
             total += current.metadata()?.len();
             continue;
@@ -362,6 +368,9 @@ fn directory_size(path: &Path) -> Result<u64, CacheError> {
 
 fn latest_mtime(path: &Path) -> u64 {
     fn walk(path: &Path, latest: &mut SystemTime) {
+        if path.is_symlink() {
+            return;
+        }
         if let Ok(metadata) = path.metadata() {
             if let Ok(modified) = metadata.modified() {
                 if modified > *latest {

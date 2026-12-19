@@ -2,6 +2,7 @@
 //! Publishing itself stays outside this type so unit tests can assert the payload
 //! without opening a socket.
 
+pub mod lifecycle;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
@@ -32,7 +33,7 @@ pub enum CoreError {
     Cache(#[from] CacheError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct JobDistribution {
     pub local: u32,
     pub github_free: u32,
@@ -94,12 +95,13 @@ pub struct TickOutcome {
     pub free_slots: u32,
     pub publish: Option<(RouterPayload, PublishReason)>,
     pub spawned: Vec<String>,
+    pub requested: Vec<WorkerOs>,
     pub stopped: Vec<String>,
     pub wiped: Vec<PathBuf>,
     pub errors: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct HistoryPoint {
     pub at_unix: u64,
     pub cpu_percent: f32,
@@ -107,7 +109,7 @@ pub struct HistoryPoint {
     pub disk_free_gb: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct WorkerView {
     pub id: String,
     pub os: String,
@@ -119,7 +121,7 @@ pub struct WorkerView {
     pub started_unix: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct CacheEntryView {
     pub path: String,
     pub kind: String,
@@ -128,14 +130,14 @@ pub struct CacheEntryView {
     pub locked: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct CacheGroupView {
     pub kind: String,
     pub bytes: u64,
     pub entries: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct CacheView {
     pub total_bytes: u64,
     pub max_bytes: u64,
@@ -144,14 +146,14 @@ pub struct CacheView {
     pub entries: Vec<CacheEntryView>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct CredentialStatus {
     pub auth_mode: String,
     pub pat_configured: bool,
     pub app_key_configured: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct Snapshot {
     pub cpu_percent: f32,
     pub mem_used_percent: f32,
@@ -173,6 +175,7 @@ pub struct Snapshot {
     pub distribution: JobDistribution,
     pub cache: CacheView,
     pub billing_percent: Option<f64>,
+    pub billing_net_amount: Option<f64>,
     pub billing_used_minutes: Option<f64>,
     pub billing_included_minutes: Option<f64>,
     pub billing_note: Option<String>,
@@ -283,7 +286,8 @@ where
         if sample.available_memory_gb <= 0.0 {
             return self.config.runners.max_concurrent;
         }
-        let held_gb = self.workers.len() as f64 * f64::from(self.config.runners.container_memory_gb);
+        let held_gb =
+            self.workers.len() as f64 * f64::from(self.config.runners.container_memory_gb);
         let cap = linux_memory_cap_gb(sample.available_memory_gb, held_gb);
         let per = self.config.runners.container_memory_gb.max(1);
         cap / per
@@ -297,14 +301,6 @@ where
         self.runner_script = path;
     }
 
-    pub fn push_jit(&mut self, token: String) {
-        self.jit.push_token(token);
-    }
-
-    pub fn queued_jit(&self) -> usize {
-        self.jit.queued()
-    }
-
     pub fn set_billing(&mut self, billing: BillingUsage) {
         self.billing = billing;
     }
@@ -314,17 +310,37 @@ where
         self.app_key_configured = app_key_configured;
     }
 
+    fn set_pause_marker(&mut self, paused: bool) {
+        if !self.jit.deferred() {
+            return;
+        }
+        let path = self.work_root.join("paused");
+        let result = if paused {
+            std::fs::write(path, [])
+        } else {
+            std::fs::remove_file(path)
+        };
+        if let Err(e) = result {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                self.note_publish_failure(e.to_string());
+            }
+        }
+    }
+
     pub fn pause(&mut self) {
+        self.set_pause_marker(true);
         self.manual_pause = true;
         self.draining = false;
     }
 
     pub fn resume(&mut self) {
+        self.set_pause_marker(false);
         self.manual_pause = false;
         self.draining = false;
     }
 
     pub fn emergency_drain(&mut self) {
+        self.set_pause_marker(true);
         self.manual_pause = true;
         self.draining = true;
     }
@@ -350,6 +366,11 @@ where
 
     pub fn ingest_remote_jobs(&mut self, jobs: &[crate::github::RemoteJob], now: u64) {
         let today = format_ymd(unix_to_ymd(now));
+        if self.distribution_day != today {
+            self.distribution = JobDistribution::default();
+            self.distribution_day = today.clone();
+            self.seen_remote.clear();
+        }
         for job in jobs {
             if format_ymd(unix_to_ymd(job.created_unix)) != today {
                 continue;
@@ -379,8 +400,8 @@ where
         let mut stopped = Vec::new();
         let mut spawned = Vec::new();
 
-        self.reap(&mut wiped, &mut errors);
         self.apply_events(&input.events, input.now, &mut wiped, &mut errors);
+        self.reap(&mut wiped, &mut errors);
 
         let mut directive = self.scaler.observe(&input.sample);
         if !matches!(directive, ScaleDirective::HardStop { .. }) {
@@ -408,6 +429,18 @@ where
             max_idle: self.config.runners.max_idle,
             os_mode: self.config.runners.os_mode,
         };
+        let restarts: Vec<_> = self
+            .workers
+            .iter()
+            .filter(|w| w.restart_when_done && w.state == WorkerState::Idle)
+            .map(|w| w.id.clone())
+            .collect();
+        for id in restarts {
+            match self.stop_idle(&id) {
+                Ok(()) => stopped.push(id),
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
         let plan = plan_fleet(&self.workers, &goal);
         for id in plan.stop_ids {
             match self.stop_idle(&id) {
@@ -420,7 +453,12 @@ where
                 worker.state = WorkerState::Draining;
             }
         }
+        let mut requested = Vec::new();
         for os in plan.spawn_os {
+            if self.jit.deferred() {
+                requested.push(os);
+                continue;
+            }
             match self.spawn_worker(os, input.now) {
                 Ok(worker) => {
                     spawned.push(worker.id.clone());
@@ -450,6 +488,7 @@ where
             directive,
             publish,
             spawned,
+            requested,
             stopped,
             wiped,
             errors,
@@ -463,6 +502,15 @@ where
             .find(|worker| worker.id == id)
             .cloned()
             .ok_or_else(|| RunnerError::UnknownWorker(id.to_string()))?;
+        if self.jit.deferred() {
+            if let Some(found) = self.workers.iter_mut().find(|candidate| candidate.id == id) {
+                found.restart_when_done = true;
+                if found.state == WorkerState::Busy {
+                    found.state = WorkerState::Draining;
+                }
+            }
+            return Ok(());
+        }
         if matches!(worker.state, WorkerState::Busy | WorkerState::Draining) {
             if let Some(found) = self.workers.iter_mut().find(|candidate| candidate.id == id) {
                 found.restart_when_done = true;
@@ -471,11 +519,31 @@ where
             return Ok(());
         }
         self.spawner.stop(&worker, StopMode::Graceful)?;
-        let _ = self.spawner.wipe_work(&worker.work_dir);
+        self.spawner.wipe_work(&worker.work_dir)?;
         self.workers.retain(|candidate| candidate.id != id);
         let replacement = self.spawn_worker(worker.os, now)?;
         self.workers.push(replacement);
         Ok(())
+    }
+
+    pub fn active_cache_paths(&self) -> Vec<PathBuf> {
+        self.workers
+            .iter()
+            .filter_map(|w| {
+                let reg = w.registration.as_ref()?;
+                Some(self.worker_cache(&w.id, w.os, reg))
+            })
+            .collect()
+    }
+
+    fn worker_cache(&self, id: &str, os: WorkerOs, reg: &crate::runner::Registration) -> PathBuf {
+        let namespace = match reg.scope {
+            crate::config::Scope::Repo => {
+                format!("repo-{}", reg.target.replace('/', "@").to_ascii_lowercase())
+            }
+            crate::config::Scope::Org => format!("ephemeral-{id}"),
+        };
+        self.config.cache_root().join(namespace).join(os.as_str())
     }
 
     pub fn lru_cleanup(&mut self, disk_free_gb: f64, now: u64) -> Result<EvictPlan, CacheError> {
@@ -487,6 +555,12 @@ where
             disk_watermark_bytes: gb_to_bytes(self.config.cache.disk_free_watermark_gb as f64),
             now_unix: now,
         };
+        let active = self.active_cache_paths();
+        for entry in &mut self.cache_entries {
+            entry.locked |= active
+                .iter()
+                .any(|p| entry.path.starts_with(p) || p.starts_with(&entry.path));
+        }
         let plan = plan_eviction(&self.cache_entries, &config);
         let paths: Vec<_> = plan
             .delete
@@ -502,6 +576,7 @@ where
     }
 
     pub fn evict_paths(&mut self, paths: &[PathBuf]) -> Result<Vec<PathBuf>, CacheError> {
+        let active = self.active_cache_paths();
         let locked: HashSet<_> = self
             .cache_entries
             .iter()
@@ -510,7 +585,13 @@ where
             .collect();
         let allowed: Vec<_> = paths
             .iter()
-            .filter(|path| !locked.contains(*path))
+            .filter(|path| {
+                !locked.contains(*path)
+                    && self.cache_entries.iter().any(|entry| entry.path == **path)
+                    && !active
+                        .iter()
+                        .any(|p| path.starts_with(p) || p.starts_with(*path))
+            })
             .cloned()
             .collect();
         let deleted = apply_deletions(&self.config.cache_root(), &allowed)?;
@@ -540,7 +621,9 @@ where
     pub fn note_publish_success(&mut self, payload: RouterPayload, now: u64) {
         self.planner.mark_published(payload, now);
         self.force_sync = false;
-        self.last_error = None;
+        if !self.jit.deferred() {
+            self.last_error = None;
+        }
     }
 
     pub fn note_publish_failure(&mut self, message: impl Into<String>) {
@@ -571,15 +654,21 @@ where
                 });
             }
         }
-        let (billing_percent, billing_used_minutes, billing_included_minutes) = match &self.billing
-        {
-            BillingUsage::Available {
-                percent,
-                used_minutes,
-                included_minutes,
-            } => (Some(*percent), Some(*used_minutes), Some(*included_minutes)),
-            BillingUsage::Unavailable { .. } => (None, None, None),
-        };
+        let (billing_percent, billing_used_minutes, billing_included_minutes, billing_net_amount) =
+            match &self.billing {
+                BillingUsage::Available {
+                    percent,
+                    used_minutes,
+                    net_amount,
+                    included_minutes,
+                } => (
+                    Some(*percent),
+                    Some(*used_minutes),
+                    Some(*included_minutes),
+                    *net_amount,
+                ),
+                BillingUsage::Unavailable { .. } => (None, None, None, None),
+            };
         let auth_mode = match self.config.github.auth_mode {
             crate::config::AuthMode::GithubApp => "github_app",
             crate::config::AuthMode::Pat => "pat",
@@ -652,6 +741,7 @@ where
             },
             billing_percent,
             billing_used_minutes,
+            billing_net_amount,
             billing_included_minutes,
             billing_note: self.billing.note(),
             overflow_label: self.last_payload.overflow_label.clone(),
@@ -707,7 +797,7 @@ where
                         errors.push(format!("unknown worker {worker_id}"));
                         continue;
                     };
-                    if worker.state != WorkerState::Idle {
+                    if !matches!(worker.state, WorkerState::Idle | WorkerState::Pending) {
                         errors.push(format!("worker {worker_id} is not idle"));
                         continue;
                     }
@@ -763,7 +853,7 @@ where
             return Err(RunnerError::RefusingToStopBusy(id.to_string()));
         }
         self.spawner.stop(&worker, StopMode::Graceful)?;
-        let _ = self.spawner.wipe_work(&worker.work_dir);
+        self.spawner.wipe_work(&worker.work_dir)?;
         self.workers.retain(|candidate| candidate.id != id);
         Ok(())
     }
@@ -771,11 +861,29 @@ where
     fn spawn_worker(&mut self, os: WorkerOs, now: u64) -> Result<Worker, RunnerError> {
         self.id_counter += 1;
         let id = format!("w{}", self.id_counter);
-        let work_dir = self.work_root.join(&id).join("_work");
-        std::fs::create_dir_all(&work_dir)?;
-        assert_safe_work_dir(&work_dir)?;
         let labels = runner_labels(&self.config.local_label(), os);
         let jit = self.jit.mint(&id, &labels)?;
+        self.launch(id, os, now, labels, jit, None)
+    }
+
+    fn launch(
+        &mut self,
+        id: String,
+        os: WorkerOs,
+        now: u64,
+        labels: Vec<String>,
+        jit: String,
+        registration: Option<crate::runner::Registration>,
+    ) -> Result<Worker, RunnerError> {
+        let work_dir = self.work_root.join(&id).join("_work");
+        assert_safe_work_dir(&work_dir)?;
+        std::fs::create_dir(work_dir.parent().unwrap())?;
+        std::fs::create_dir(&work_dir)?;
+        let mut cache_root = self.config.cache_root();
+        if let Some(reg) = &registration {
+            cache_root = self.worker_cache(&id, os, reg);
+            std::fs::create_dir_all(&cache_root)?;
+        }
         let memory_gb = self.config.runners.container_memory_gb;
         let heap = self.config.runners.node_max_old_space_mb;
         let plan = match os {
@@ -786,7 +894,7 @@ where
                 memory_gb,
                 node_max_old_space_mb: heap,
                 platform: self.config.runners.container_platform.clone(),
-                cache_root: self.config.cache_root(),
+                cache_root: cache_root.clone(),
                 work_dir: work_dir.clone(),
                 jit_config: jit,
                 labels,
@@ -797,7 +905,7 @@ where
                 work_dir: work_dir.clone(),
                 jit_config: jit,
                 node_max_old_space_mb: heap,
-                cache_root: self.config.cache_root(),
+                cache_root: cache_root.clone(),
                 labels,
             }),
         };
@@ -805,7 +913,12 @@ where
         Ok(Worker {
             id,
             os,
-            state: WorkerState::Idle,
+            state: if registration.is_some() {
+                WorkerState::Pending
+            } else {
+                WorkerState::Idle
+            },
+            registration,
             memory_limit_mb: memory_gb as u64 * 1024,
             memory_used_mb: 0,
             work_dir,
@@ -826,6 +939,7 @@ fn worker_view(worker: &Worker, now: u64) -> WorkerView {
         worker.started_unix
     };
     let status = match worker.state {
+        WorkerState::Pending => "pending",
         WorkerState::Idle => "idle",
         WorkerState::Busy => "busy",
         WorkerState::Draining => "draining",
@@ -879,6 +993,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = engine_in(dir.path(), Config::default());
         engine.set_billing(BillingUsage::Available {
+            net_amount: None,
             used_minutes: 100.0,
             included_minutes: 2_000.0,
             percent: 5.0,
@@ -934,6 +1049,7 @@ mod tests {
         engine.note_publish_success(payload, 1_030);
 
         engine.set_billing(BillingUsage::Available {
+            net_amount: None,
             used_minutes: 1_800.0,
             included_minutes: 2_000.0,
             percent: 90.0,

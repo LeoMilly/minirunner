@@ -7,12 +7,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::{LinuxRuntime, OsMode};
 
-pub const DEFAULT_RUNNER_IMAGE: &str = "ghcr.io/actions/actions-runner:latest";
+pub const DEFAULT_RUNNER_IMAGE: &str = "ghcr.io/actions/actions-runner@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f";
 
 #[derive(Debug, Error)]
 pub enum RunnerError {
@@ -30,7 +30,7 @@ pub enum RunnerError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerOs {
     Linux,
@@ -46,9 +46,10 @@ impl WorkerOs {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerState {
+    Pending,
     Idle,
     Busy,
     Draining,
@@ -61,8 +62,9 @@ pub enum StopMode {
     Kill,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worker {
+    pub registration: Option<Registration>,
     pub id: String,
     pub os: WorkerOs,
     pub state: WorkerState,
@@ -138,9 +140,8 @@ pub trait Spawner {
 
 pub trait JitSource {
     fn mint(&mut self, worker_id: &str, labels: &[String]) -> Result<String, RunnerError>;
-    fn push_token(&mut self, _token: String) {}
-    fn queued(&self) -> usize {
-        0
+    fn deferred(&self) -> bool {
+        false
     }
 }
 
@@ -157,27 +158,22 @@ impl JitSource for StaticJit {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct JitQueue {
-    pub tokens: std::collections::VecDeque<String>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Registration {
+    pub scope: crate::config::Scope,
+    pub target: String,
+    pub runner_id: u64,
 }
 
-impl JitSource for JitQueue {
-    fn mint(&mut self, _worker_id: &str, _labels: &[String]) -> Result<String, RunnerError> {
-        self.tokens
-            .pop_front()
-            .filter(|token| !token.trim().is_empty())
-            .ok_or(RunnerError::MissingJitConfig)
-    }
+#[derive(Debug, Default)]
+pub struct OnDemandJit;
 
-    fn push_token(&mut self, token: String) {
-        if !token.trim().is_empty() {
-            self.tokens.push_back(token);
-        }
+impl JitSource for OnDemandJit {
+    fn deferred(&self) -> bool {
+        true
     }
-
-    fn queued(&self) -> usize {
-        self.tokens.len()
+    fn mint(&mut self, _: &str, _: &[String]) -> Result<String, RunnerError> {
+        Err(RunnerError::MissingJitConfig)
     }
 }
 
@@ -269,8 +265,16 @@ fn docker_args(runtime: LinuxRuntime, args: &[&str]) -> Vec<String> {
 
 impl Spawner for CommandSpawner {
     fn spawn(&mut self, plan: &LaunchPlan) -> Result<Spawned, RunnerError> {
+        let dir = match plan {
+            LaunchPlan::Linux(l) => &l.work_dir,
+            LaunchPlan::Macos(m) => &m.work_dir,
+        };
+        install_hooks(dir)?;
         match plan {
             LaunchPlan::Linux(linux) => {
+                for (host, _) in cache_mounts(&linux.cache_root) {
+                    std::fs::create_dir_all(host)?;
+                }
                 let mut args = Vec::new();
                 if let Some(context) = linux.runtime.docker_context() {
                     args.push("--context".into());
@@ -296,11 +300,42 @@ impl Spawner for CommandSpawner {
             }
             LaunchPlan::Macos(macos) => {
                 std::fs::create_dir_all(&macos.work_dir)?;
-                let (program, args, env) = macos_command(macos);
+                let mut local = macos.clone();
+                let root = macos.work_dir.parent().unwrap();
+                let source = macos
+                    .runner_script
+                    .parent()
+                    .ok_or_else(|| RunnerError::UnsafePath("runner script".into()))?;
+                // Copy only the unpacked distribution, never credentials or previous jobs.
+                for item in [
+                    "bin",
+                    "externals",
+                    "run.sh",
+                    "run-helper.sh.template",
+                    "env.sh",
+                ] {
+                    let status = Command::new("cp")
+                        .arg("-R")
+                        .arg(source.join(item))
+                        .arg(root)
+                        .status()?;
+                    if !status.success() {
+                        return Err(RunnerError::Spawn(format!("cannot copy {item}")));
+                    }
+                }
+                local.runner_script = root.join("bin/Runner.Listener");
+                let (program, args, env) = macos_command(&local);
                 let mut command = Command::new(&program);
                 command
+                    .arg("run")
                     .args(&args)
-                    .current_dir(macos.runner_script.parent().unwrap_or(Path::new(".")));
+                    .current_dir(root)
+                    .env_clear()
+                    .env(
+                        "PATH",
+                        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                    )
+                    .env("HOME", root);
                 for (key, value) in env {
                     command.env(key, value);
                 }
@@ -318,18 +353,20 @@ impl Spawner for CommandSpawner {
         if matches!(worker.state, WorkerState::Busy | WorkerState::Draining) {
             return Err(RunnerError::RefusingToStopBusy(worker.id.clone()));
         }
+        let _fence = StopFence::claim(worker)?;
         match worker.os {
             WorkerOs::Linux => {
                 let action = match mode {
                     StopMode::Graceful => "stop",
                     StopMode::Kill => "kill",
                 };
-                let name = format!("minirunner-{}", worker.id);
+                let args = match mode {
+                    StopMode::Graceful => vec![action, "-t", "30", worker.handle.as_str()],
+                    StopMode::Kill => vec![action, worker.handle.as_str()],
+                };
+                let name = &worker.handle;
                 let status = Command::new(&self.docker_bin)
-                    .args(docker_args(
-                        worker.runtime,
-                        &[action, "-t", "30", &name],
-                    ))
+                    .args(docker_args(worker.runtime, &args))
                     .status()
                     .map_err(|err| RunnerError::Spawn(err.to_string()))?;
                 if !status.success() {
@@ -343,7 +380,7 @@ impl Spawner for CommandSpawner {
                 let Some(pid) = worker
                     .handle
                     .strip_prefix("pid:")
-                    .and_then(|raw| raw.parse().ok())
+                    .and_then(|raw| raw.parse::<i32>().ok())
                 else {
                     return Err(RunnerError::Spawn(format!(
                         "bad pid handle {}",
@@ -354,9 +391,32 @@ impl Spawner for CommandSpawner {
                     StopMode::Graceful => nix::sys::signal::Signal::SIGTERM,
                     StopMode::Kill => nix::sys::signal::Signal::SIGKILL,
                 };
+                let command = Command::new("ps")
+                    .args(["-p", &pid.to_string(), "-o", "command="])
+                    .output()?;
+                let expected = worker
+                    .work_dir
+                    .with_file_name("bin")
+                    .join("Runner.Listener");
+                if !command.status.success()
+                    || !String::from_utf8_lossy(&command.stdout)
+                        .trim_start()
+                        .starts_with(expected.to_string_lossy().as_ref())
+                {
+                    return Err(RunnerError::Spawn("runner process identity changed".into()));
+                }
+                if pid <= 1 {
+                    return Err(RunnerError::UnsafePath("invalid pid".into()));
+                }
                 nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal)
                     .map_err(|err| RunnerError::Spawn(err.to_string()))?;
-                Ok(())
+                for _ in 0..100 {
+                    if !pid_alive(&worker.handle) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(RunnerError::Spawn("runner still exiting".into()))
             }
         }
     }
@@ -373,14 +433,28 @@ impl Spawner for CommandSpawner {
     fn is_alive(&self, worker: &Worker) -> bool {
         match worker.os {
             WorkerOs::Linux => {
-                let name = format!("minirunner-{}", worker.id);
+                let name = &worker.handle;
                 let output = Command::new(&self.docker_bin)
                     .args(docker_args(
                         worker.runtime,
-                        &["inspect", "-f", "{{.State.Running}}", &name],
+                        &[
+                            "container",
+                            "ls",
+                            "--all",
+                            "--filter",
+                            &format!("id={name}"),
+                            "--format",
+                            "{{.State}}",
+                        ],
                     ))
                     .output();
-                matches!(output, Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
+                match output {
+                    Ok(out) if out.status.success() => !matches!(
+                        String::from_utf8_lossy(&out.stdout).trim(),
+                        "" | "exited" | "dead"
+                    ),
+                    _ => true,
+                }
             }
             WorkerOs::Macos => pid_alive(&worker.handle),
         }
@@ -394,7 +468,15 @@ pub fn pid_alive(handle: &str) -> bool {
     else {
         return false;
     };
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+    if pid <= 1 {
+        return false;
+    }
+    let pid = nix::unistd::Pid::from_raw(pid);
+    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+    match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+        Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => false,
+        _ => nix::sys::signal::kill(pid, None) != Err(nix::errno::Errno::ESRCH),
+    }
 }
 
 pub fn assert_safe_work_dir(path: &Path) -> Result<(), RunnerError> {
@@ -410,15 +492,96 @@ pub fn assert_safe_work_dir(path: &Path) -> Result<(), RunnerError> {
     Ok(())
 }
 
+fn hook_dir(work: &Path) -> PathBuf {
+    work.with_file_name("hooks")
+}
+
+fn hook_env(dir: &Path) -> Vec<(String, String)> {
+    [
+        ("ACTIONS_RUNNER_HOOK_JOB_STARTED", "start.sh"),
+        ("ACTIONS_RUNNER_HOOK_JOB_COMPLETED", "finish.sh"),
+    ]
+    .map(|(key, file)| (key.to_string(), dir.join(file).display().to_string()))
+    .into()
+}
+
+fn install_hooks(work: &Path) -> Result<(), RunnerError> {
+    use std::os::unix::fs::PermissionsExt;
+    assert_safe_work_dir(work)?;
+    let dir = hook_dir(work);
+    std::fs::create_dir(&dir)?;
+    for (file, body) in [
+        (
+            "start.sh",
+            r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+mkdir claimed
+printf '%.256s' "${GITHUB_JOB:-job}" > claimed/job
+"#,
+        ),
+        (
+            "finish.sh",
+            r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+touch claimed/finished
+"#,
+        ),
+    ] {
+        let path = dir.join(file);
+        std::fs::write(&path, body)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+// A single atomic mkdir arbitrates job start vs idle shutdown.
+struct StopFence(PathBuf);
+impl StopFence {
+    fn claim(worker: &Worker) -> Result<Self, RunnerError> {
+        if worker.state != WorkerState::Idle {
+            return Err(RunnerError::RefusingToStopBusy(worker.id.clone()));
+        }
+        let path = hook_dir(&worker.work_dir).join("claimed");
+        std::fs::create_dir(&path)
+            .map_err(|_| RunnerError::RefusingToStopBusy(worker.id.clone()))?;
+        Ok(Self(path))
+    }
+}
+impl Drop for StopFence {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+pub fn hook_status(worker: &Worker) -> Option<(String, bool)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = hook_dir(&worker.work_dir).join("claimed");
+    if !dir.exists() {
+        return None;
+    }
+    let mut name = String::new();
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(dir.join("job"))
+    {
+        let _ = file.take(256).read_to_string(&mut name);
+    }
+    Some((name, dir.join("finished").exists()))
+}
+
 pub fn cache_mounts(root: &Path) -> Vec<(PathBuf, String)> {
     [
-        ("pnpm", "/root/.local/share/pnpm/store"),
-        ("npm", "/root/.npm"),
-        ("yarn", "/usr/local/share/.cache/yarn"),
+        ("pnpm", "/home/runner/.local/share/pnpm/store"),
+        ("npm", "/home/runner/.npm"),
+        ("yarn", "/home/runner/.cache/yarn"),
         ("next", "/cache/next"),
-        ("cargo", "/root/.cargo"),
-        ("go", "/root/go"),
-        ("pip", "/root/.cache/pip"),
+        ("cargo", "/home/runner/.cargo"),
+        ("go", "/home/runner/go"),
+        ("pip", "/home/runner/.cache/pip"),
     ]
     .into_iter()
     .map(|(dir, guest)| (root.join(dir), guest.to_string()))
@@ -496,7 +659,14 @@ pub fn docker_run_args(plan: &LinuxLaunch) -> Vec<String> {
         args.push(format!("{}:{}", host.display(), guest));
     }
     args.push("-v".into());
-    args.push(format!("{}:/runner/_work", plan.work_dir.display()));
+    args.push(format!("{}:/home/runner/_work", plan.work_dir.display()));
+    args.extend([
+        "-v".into(),
+        format!("{}:/opt/minirunner", hook_dir(&plan.work_dir).display()),
+    ]);
+    for (key, value) in hook_env(Path::new("/opt/minirunner")) {
+        args.extend(["-e".into(), format!("{key}={value}")]);
+    }
     args.push(plan.image.clone());
     args.push("./run.sh".into());
     args.push("--jitconfig".into());
@@ -516,6 +686,7 @@ pub fn redacted_docker_args(plan: &LinuxLaunch) -> Vec<String> {
 
 pub fn macos_command(plan: &MacosLaunch) -> (String, Vec<String>, Vec<(String, String)>) {
     let mut env = macos_cache_env(&plan.cache_root);
+    env.extend(hook_env(&hook_dir(&plan.work_dir)));
     env.push(("RUNNER_WORKDIR".into(), plan.work_dir.display().to_string()));
     env.push((
         "NODE_OPTIONS".into(),
@@ -566,6 +737,10 @@ pub fn plan_fleet(workers: &[Worker], goal: &FleetGoal) -> FleetPlan {
         };
     }
 
+    let pending = workers
+        .iter()
+        .filter(|w| w.state == WorkerState::Pending)
+        .count() as u32;
     let max_concurrent = goal.max_concurrent;
     let max_idle = goal.max_idle.min(max_concurrent);
     let min_idle = goal.min_idle.min(max_idle);
@@ -581,7 +756,7 @@ pub fn plan_fleet(workers: &[Worker], goal: &FleetGoal) -> FleetPlan {
     }
 
     let mut spawn_os = Vec::new();
-    let mut projected_idle = kept.len() as u32;
+    let mut projected_idle = kept.len() as u32 + pending;
     let mut projected_total = busy_count + projected_idle;
     while projected_idle < min_idle && projected_total < max_concurrent {
         spawn_os.push(choose_os(workers, &spawn_os, goal.os_mode));
@@ -642,6 +817,7 @@ mod tests {
 
     fn worker(id: &str, state: WorkerState, os: WorkerOs, started: u64) -> Worker {
         Worker {
+            registration: None,
             id: id.into(),
             os,
             state,
@@ -748,6 +924,81 @@ mod tests {
             .iter()
             .any(|(key, value)| key == "CARGO_HOME" && value.ends_with("/cache/cargo")));
         assert!(env.iter().any(|(key, _)| key == "DERIVED_DATA_DIR"));
+    }
+
+    #[test]
+    fn hook_arbitrates_stop_and_preserves_finished_job_until_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut w = worker("w1", WorkerState::Idle, WorkerOs::Linux, 1);
+        w.work_dir = temp.path().join("_work");
+        install_hooks(&w.work_dir).unwrap();
+        let run = |script: &str| {
+            Command::new(hook_dir(&w.work_dir).join(script))
+                .env("GITHUB_JOB", "build")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let guard = StopFence::claim(&w).unwrap();
+        assert!(!run("start.sh"));
+        drop(guard);
+        assert!(run("start.sh"));
+        assert!(StopFence::claim(&w).is_err());
+        assert_eq!(hook_status(&w), Some(("build".into(), false)));
+        assert!(run("finish.sh"));
+        assert_eq!(hook_status(&w), Some(("build".into(), true)));
+        assert!(StopFence::claim(&w).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires Docker Desktop and the official runner image"]
+    fn docker_mounts_and_hooks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut w = worker("smoke", WorkerState::Idle, WorkerOs::Linux, 1);
+        w.work_dir = root.join("_work");
+        std::fs::create_dir(&w.work_dir).unwrap();
+        install_hooks(&w.work_dir).unwrap();
+        for (host, _) in cache_mounts(&root) {
+            std::fs::create_dir_all(host).unwrap();
+        }
+        let plan = LinuxLaunch {
+            worker_id: format!("smoke-{}", std::process::id()),
+            runtime: LinuxRuntime::Docker,
+            image: DEFAULT_RUNNER_IMAGE.into(),
+            memory_gb: 1,
+            node_max_old_space_mb: 512,
+            platform: "linux/arm64".into(),
+            cache_root: root.clone(),
+            work_dir: w.work_dir.clone(),
+            jit_config: String::new(),
+            labels: vec![],
+        };
+        let mut args = docker_run_args(&plan);
+        args.truncate(args.len() - 3);
+        args[1] = "--network=none".into();
+        let out = Command::new(resolve_tool("docker"))
+            .args(args)
+            .args([
+                "sh",
+                "-ec",
+                r#"test -x ./run.sh
+test "$HOME" = /home/runner
+touch _work/result "$HOME/.npm/cache"
+GITHUB_JOB=smoke "$ACTIONS_RUNNER_HOOK_JOB_STARTED"
+"$ACTIONS_RUNNER_HOOK_JOB_COMPLETED""#,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(root.join("npm/cache").is_file());
+        assert!(w.work_dir.join("result").is_file());
+        assert_eq!(hook_status(&w), Some(("smoke".into(), true)));
     }
 
     #[test]

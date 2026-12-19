@@ -66,7 +66,7 @@ pub enum RouteTarget {
     Fallback,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncRecord {
     pub at_unix: u64,
     pub reason: String,
@@ -292,6 +292,7 @@ mod tests {
     fn three_tier_selection_respects_order_and_cap() {
         let providers = Config::default().providers;
         let under = BillingUsage::Available {
+            net_amount: None,
             used_minutes: 100.0,
             included_minutes: 2_000.0,
             percent: 5.0,
@@ -299,6 +300,7 @@ mod tests {
         assert_eq!(select_overflow(&providers, &under).label, "ubuntu-latest");
 
         let exact_cap = BillingUsage::Available {
+            net_amount: None,
             used_minutes: 1_600.0,
             included_minutes: 2_000.0,
             percent: 80.0,
@@ -309,6 +311,7 @@ mod tests {
         );
 
         let over = BillingUsage::Available {
+            net_amount: None,
             used_minutes: 1_900.0,
             included_minutes: 2_000.0,
             percent: 95.0,

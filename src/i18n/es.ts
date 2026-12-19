@@ -110,6 +110,7 @@ export const es: Catalog = {
   includedMinutes: "Minutos incluidos de GitHub",
   usageUnavailable: "Uso no disponible",
   minutes: "{used} / {included} min",
+  netCompute: "Cómputo de Actions tras descuentos",
   billingHint:
     "Mientras el uso esté bajo el tope de GitHub Free, el desborde usa esa etiqueta. Al llegar al tope, toma el siguiente proveedor de tipo label. No hace falta una clave de API de terceros.",
   githubConnection: "Conexión con GitHub",

@@ -9,16 +9,16 @@ use std::time::Duration;
 
 use minirunner_core::cache::scan_cache_dir;
 use minirunner_core::config::{
-    default_config_path, default_work_root, AuthMode, Config, ConfigError, OsMode,
+    default_config_path, default_work_root, AuthMode, Config, ConfigError,
 };
-use minirunner_core::engine::{Engine, Snapshot, TickInput};
+use minirunner_core::engine::{Engine, Snapshot};
 use minirunner_core::github::{
     exchange_installation_token, mint_app_jwt, BillingUsage, GithubApi, GithubClient,
-    GithubEndpoint, JitRequest, ReqwestTransport,
+    GithubEndpoint, ReqwestTransport,
 };
-use minirunner_core::monitor::{disk_usage_gb, LiveProbe, PressureLevel, Sample};
+use minirunner_core::monitor::{disk_usage_gb, LiveProbe};
 use minirunner_core::router::{PublishReason, RouterPayload, SyncRecord};
-use minirunner_core::runner::{runner_labels, CommandSpawner, JitQueue, WorkerOs, WorkerState};
+use minirunner_core::runner::{CommandSpawner, OnDemandJit};
 use minirunner_core::secrets::{system_secret_store, SecretStore, ACCOUNT_APP_KEY, ACCOUNT_PAT};
 use minirunner_core::timeutil::{now_unix, year_month};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -27,7 +27,7 @@ use tauri::{
     AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent, Wry,
 };
 
-type Fleet = Engine<CommandSpawner, JitQueue>;
+type Fleet = Engine<CommandSpawner, OnDemandJit>;
 
 mod i18n;
 
@@ -36,8 +36,7 @@ mod commands_setup;
 
 use commands_setup::{
     check_environment, detect_github_installation, install_colima, launch_agent_status,
-    set_launch_agent,
-    start_github_manifest_flow, test_github_connection,
+    set_launch_agent, start_github_manifest_flow, test_github_connection,
 };
 
 struct CachedToken {
@@ -140,7 +139,7 @@ fn build_state() -> AppState {
     let mut engine = Engine::new(
         config,
         CommandSpawner::default(),
-        JitQueue::default(),
+        OnDemandJit::default(),
         default_work_root(),
     )
     .expect("default MiniRunner config and work directory");
@@ -495,6 +494,13 @@ fn github_client(token: String, config: &Config) -> Result<GithubClient<ReqwestT
 }
 
 async fn supervisor(app: AppHandle) {
+    let _owner = match with_fleet(&app, |e| e.acquire()).and_then(|r| r) {
+        Ok(owner) => owner,
+        Err(err) => {
+            let _ = with_fleet(&app, |e| e.note_publish_failure(err));
+            return;
+        }
+    };
     let disk_path = match with_fleet(&app, |engine| engine.config().cache_root()) {
         Ok(root) => {
             let _ = std::fs::create_dir_all(&root);
@@ -513,6 +519,10 @@ async fn supervisor(app: AppHandle) {
     loop {
         if app.state::<AppState>().quitting.load(Ordering::SeqCst) {
             break;
+        }
+        if !with_fleet(&app, |e| e.config().onboarding_completed).unwrap_or(false) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
         }
         let interval = with_fleet(&app, |engine| {
             engine.config().scaling.poll_interval_sec.max(1)
@@ -533,20 +543,22 @@ async fn supervisor(app: AppHandle) {
             refresh_cache(&app, sample.disk_free_gb).await;
             last_cache = now;
         }
-        prefetch_jit(&app).await;
-        let publish_plan = match with_fleet(&app, |engine| {
-            engine
-                .tick(TickInput {
-                    now,
-                    sample,
-                    events: Vec::new(),
-                })
-                .publish
-        }) {
+        let fleet = app.state::<AppState>().engine.clone();
+        let Ok(config) = with_fleet(&app, |e| e.config().clone()) else {
+            break;
+        };
+        let client = access_token(&app, &config)
+            .await
+            .and_then(|t| github_client(t, &config));
+        let publish_plan = match minirunner_core::engine::lifecycle::cycle(
+            &fleet, &config, client, sample,
+        )
+        .await
+        {
             Ok(plan) => plan,
-            Err(_) => {
-                tokio::time::sleep(Duration::from_secs(interval)).await;
-                continue;
+            Err(err) => {
+                let _ = with_fleet(&app, |e| e.note_publish_failure(err));
+                None
             }
         };
         if let Some((payload, reason)) = publish_plan {
@@ -589,18 +601,18 @@ async fn refresh_jobs(app: &AppHandle) {
     let Ok(client) = github_client(token, &config) else {
         return;
     };
-    let jobs = client.list_recent_jobs().await.unwrap_or_default();
+    let Ok(Ok(jobs)) =
+        tokio::time::timeout(Duration::from_secs(8), client.list_recent_jobs()).await
+    else {
+        return;
+    };
     let _ = with_fleet(app, |engine| engine.ingest_remote_jobs(&jobs, now_unix()));
 }
 
 async fn refresh_cache(app: &AppHandle, disk_free_gb: f64) {
     let Ok((root, prefixes)) = with_fleet(app, |engine| {
         let root = engine.config().cache_root();
-        let busy = engine
-            .workers()
-            .iter()
-            .any(|worker| matches!(worker.state, WorkerState::Busy | WorkerState::Draining));
-        let prefixes = if busy { vec![root.clone()] } else { Vec::new() };
+        let prefixes = engine.active_cache_paths();
         (root, prefixes)
     }) else {
         return;
@@ -621,47 +633,6 @@ async fn refresh_cache(app: &AppHandle, disk_free_gb: f64) {
             engine.note_publish_failure(err.to_string());
         }
     });
-}
-
-async fn prefetch_jit(app: &AppHandle) {
-    let Ok((config, queued, kinds)) = with_fleet(app, |engine| {
-        let kinds = match engine.config().runners.os_mode {
-            OsMode::Linux => vec![WorkerOs::Linux, WorkerOs::Linux],
-            OsMode::Macos => vec![WorkerOs::Macos, WorkerOs::Macos],
-            OsMode::Both => vec![WorkerOs::Linux, WorkerOs::Macos],
-        };
-        (engine.config().clone(), engine.queued_jit(), kinds)
-    }) else {
-        return;
-    };
-    if queued >= 2 {
-        return;
-    }
-    let Ok(token) = access_token(app, &config).await else {
-        return;
-    };
-    let Ok(client) = github_client(token, &config) else {
-        return;
-    };
-    for (index, os) in kinds.into_iter().take(2 - queued).enumerate() {
-        let request = JitRequest {
-            name: format!("minirunner-{}-{index}", now_unix()),
-            labels: runner_labels(&config.local_label(), os),
-            runner_group_id: 1,
-            work_folder: "_work".into(),
-        };
-        match client.generate_jitconfig(&request).await {
-            Ok(jit) => {
-                let _ = with_fleet(app, |engine| engine.push_jit(jit.encoded_jit_config));
-            }
-            Err(err) => {
-                let _ = with_fleet(app, |engine| {
-                    engine.note_publish_failure(format!("jit config: {err}"));
-                });
-                break;
-            }
-        }
-    }
 }
 
 #[tauri::command]
@@ -696,6 +667,8 @@ pub(crate) async fn persist_config(app: &AppHandle, config: Config) -> Result<Sn
     {
         return Err(message);
     }
+    with_fleet(app, |engine| engine.check_transition(&config))??;
+    clear_cached_token(app);
     let path = app.state::<AppState>().config_path.clone();
     config.save_to_path(&path).map_err(|err| err.to_string())?;
     let planned = with_fleet(app, |engine| {
@@ -776,27 +749,6 @@ async fn emergency_drain(app: AppHandle) -> Result<Snapshot, String> {
     let planned = with_fleet(&app, |engine| {
         engine.emergency_drain();
         let now = now_unix();
-        let current = engine.snapshot();
-        if current.disk_total_gb > 0.0 {
-            let _ = engine.tick(TickInput {
-                now,
-                sample: Sample {
-                    cpu_percent: current.cpu_percent,
-                    mem_pressure: match current.mem_pressure.as_str() {
-                        "warn" => PressureLevel::Warn,
-                        "critical" => PressureLevel::Critical,
-                        _ => PressureLevel::Normal,
-                    },
-                    mem_used_percent: current.mem_used_percent,
-                    available_memory_gb: 0.0,
-                    disk_free_gb: current.disk_free_gb,
-                    disk_total_gb: current.disk_total_gb,
-                    user_active: current.user_active,
-                    at_unix: now,
-                },
-                events: Vec::new(),
-            });
-        }
         engine.sync_payload(now)
     })?;
     publish(&app, planned.0, planned.1).await;

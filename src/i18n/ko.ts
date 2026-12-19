@@ -109,6 +109,7 @@ export const ko: Catalog = {
   includedMinutes: "GitHub 포함 시간",
   usageUnavailable: "사용량을 알 수 없음",
   minutes: "{used} / {included}분",
+  netCompute: "Actions 실행 비용(할인 적용 후)",
   billingHint:
     "GitHub Free 한도 미만이면 overflow가 그 라벨을 사용합니다. 한도에 닿으면 다음 label 제공자로 넘어갑니다. 타사 API 키는 필요 없습니다.",
   githubConnection: "GitHub 연결",

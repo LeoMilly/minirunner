@@ -560,6 +560,7 @@ export function RouterTab({
             }
             tone={billing >= cap ? "orange" : "green"}
           />
+          {snapshot.billing_net_amount != null && <p className="mt-2 text-sm tabular-nums">{t("netCompute")} · USD {snapshot.billing_net_amount.toFixed(2)}</p>}
           <p className="mt-2 text-xs text-zinc-500">{t("billingHint")}</p>
         </Card>
         <Card title={t("githubConnection")}>

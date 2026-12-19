@@ -492,17 +492,18 @@ impl Config {
                 runners.node_max_old_space_mb, heap_limit
             ));
         }
-        if runners.container_platform.trim().is_empty() {
-            errors.push("runners.container_platform is required".into());
+        if !matches!(
+            runners.container_platform.as_str(),
+            "linux/arm64" | "linux/amd64"
+        ) {
+            errors.push("runners.container_platform must be linux/arm64 or linux/amd64".into());
         }
         if runners.os_mode.uses_linux() {
             let product = runners
                 .container_memory_gb
                 .saturating_mul(runners.max_concurrent);
             if product == 0 {
-                errors.push(
-                    "container_memory_gb * max_concurrent must be at least 1 GB".into(),
-                );
+                errors.push("container_memory_gb * max_concurrent must be at least 1 GB".into());
             }
         }
 

@@ -109,6 +109,7 @@ export const ja: Catalog = {
   includedMinutes: "GitHub の含まれる分数",
   usageUnavailable: "使用量を取得できません",
   minutes: "{used} / {included} 分",
+  netCompute: "Actions 実行料金（割引後）",
   billingHint:
     "使用量が GitHub Free の上限未満なら、オーバーフローはそのラベルを使います。上限に達すると次の label プロバイダに移ります。他社の API キーは不要です。",
   githubConnection: "GitHub 接続",

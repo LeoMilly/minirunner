@@ -2,13 +2,12 @@
 
 Menu-bar app for a Mac that hosts a few GitHub Actions runners, keeps a shared LRU cache warm, and publishes one GitHub Actions variable so every job picks a runner before it starts. The same binary installs Colima from the command line, with no window.
 
-The Rust core lives in `crates/minirunner-core`. `crates/minirunner-host` installs Colima, checks the machine, and runs the supervisor. `crates/minirunner` is the CLI and the Rune dashboard. Closing the window leaves the menu bar running. Quit writes `free_slots: 0` to `MINIRUNNER_STATE` first, so new jobs leave the Mac immediately.
+The Rust core lives in `crates/minirunner-core`. `crates/minirunner-host` installs Colima, checks the machine, and runs the supervisor. `crates/minirunner` is the CLI and the Rune dashboard. Closing the window leaves the menu bar running. The Rune dashboard starts a separate CLI supervisor. Quitting Rune leaves it running. Use `minirunner stop` to drain it or `minirunner start` to run it in the foreground. The Tauri build still runs its own supervisor. Only one supervisor may own the work directory at a time.
 
 ## Mac
 
 - Apple silicon Mac, macOS 12 or newer. Worker memory is capped from this machine's RAM.
 - Colima for Linux runners. Docker Desktop or OrbStack also work if they are already running. `minirunner install` or the setup window can install and start Colima.
-- Colima for Linux runners. Docker Desktop or OrbStack also work if they are already running. The setup wizard can install and start Colima.
 - A private GitHub repository or organization. MiniRunner rejects public repositories
 - A GitHub App (organization → Actions variables, self-hosted runners, and billing) or a fine-grained PAT with the same rights
 
@@ -76,7 +75,7 @@ launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.minirunner.app.plist
 
 Mac에서 GitHub Actions self-hosted runner 몇 개를 메뉴 막대로 돌리는 앱입니다. 공유 캐시는 LRU로 유지하고, 잡이 시작되기 전에 GitHub Actions 변수 하나로 러너를 고릅니다. 같은 실행 파일이 창 없이 Colima를 설치합니다.
 
-Rust 핵심은 `crates/minirunner-core`에 있습니다. `crates/minirunner-host`가 Colima 설치, 환경 확인, 감독 루프를 맡고, `crates/minirunner`가 CLI와 Rune 대시보드입니다. 창을 닫아도 메뉴 막대는 남습니다. 종료하면 프로세스가 죽기 전에 `MINIRUNNER_STATE`의 `free_slots`를 0으로 올려서 새 잡은 바로 다른 제공자로 갑니다.
+Rust 핵심은 `crates/minirunner-core`에 있습니다. `crates/minirunner-host`가 Colima 설치, 환경 확인, 감독 루프를 맡고, `crates/minirunner`가 CLI와 Rune 대시보드입니다. 창을 닫아도 메뉴 막대는 남습니다. Rune 앱을 종료해도 별도 CLI 데몬이 계속 실행됩니다. `minirunner stop`은 새 작업 수락을 중지하고 진행 중인 작업이 끝난 뒤 데몬을 종료합니다. `minirunner start`로 직접 실행할 수도 있습니다. Tauri 버전은 앱 안에서 감독 루프를 실행하며, 작업 디렉터리 하나에 감독 프로세스 하나만 허용합니다.
 
 ## Mac
 
@@ -120,3 +119,21 @@ launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.minirunner.app.plist
 ```
 
 `KeepAlive`와 `RunAtLoad`가 몇 초 안에 다시 실행합니다. 먼저 `/Applications/MiniRunner.app`에 설치합니다. `.github/workflows/release-macos.yml`의 서명 없는 DMG로 본인 Mac에는 충분합니다. 서명이 필요하면 저장소 시크릿 `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`를 넣습니다.
+
+
+## Runner operations
+
+Complete onboarding before starting workers. Use trusted private repositories. Organization mode requires a private-only default runner group or a private-only group named `MiniRunner` with public repositories disabled. Pause and drain before changing targets, credentials, Docker contexts or labels.
+
+Linux uses the official runner image pinned by digest. Keep that digest up to date. Install any build tools your workflow needs. Repository caches are separated by repository and OS. Organization workers use disposable caches. Native macOS requires an unpacked runner under `~/.local/share/minirunner/actions-runner`. Each worker gets a separate copy and HOME, but native jobs still run as the logged-in OS user. Use a dedicated account and machine for trusted workloads.
+
+Only an online, idle GitHub runner counts as free. A routing variable is a snapshot and cannot reserve a slot across simultaneous workflow runs. The monthly compute amount uses GitHub's reported net charges for Actions minutes when available. Repository mode does not retrieve organization billing.
+
+### Opt-in tests
+
+Use Docker Desktop on an ARM64 Mac. The first command checks mounts and job hooks without network access inside the container. For the live test, copy [the smoke workflow](examples/smoke.yml) to `.github/workflows/smoke.yml` on the default branch of a dedicated private repository. The GitHub CLI account needs permissions to manage runners, dispatch workflows and write Actions variables. The test replaces `MINIRUNNER_STATE`, runs a real job, simulates a supervisor restart during drain and verifies cleanup. It prints the temporary directory for diagnostics if interrupted.
+
+```sh
+cargo test -p minirunner-core docker_mounts_and_hooks -- --ignored
+MINIRUNNER_TEST_REPO=owner/repo cargo test -p minirunner-core --test live_runner -- --ignored --nocapture
+```

@@ -6,20 +6,19 @@ use std::time::Duration;
 use minirunner_core::cache::scan_cache_dir;
 use minirunner_core::config::{
     default_config_path, default_work_root, memory_budget_error, AuthMode, Config, ConfigError,
-    OsMode,
 };
-use minirunner_core::engine::{Engine, Snapshot, TickInput};
+use minirunner_core::engine::{Engine, Snapshot};
 use minirunner_core::github::{
     exchange_installation_token, mint_app_jwt, BillingUsage, GithubApi, GithubClient,
-    GithubEndpoint, JitRequest, ReqwestTransport,
+    GithubEndpoint, ReqwestTransport,
 };
 use minirunner_core::monitor::{disk_usage_gb, memory_reading, LiveProbe};
 use minirunner_core::router::{PublishReason, RouterPayload, SyncRecord};
-use minirunner_core::runner::{runner_labels, CommandSpawner, JitQueue, WorkerOs};
+use minirunner_core::runner::{CommandSpawner, OnDemandJit};
 use minirunner_core::secrets::{system_secret_store, SecretStore, ACCOUNT_APP_KEY, ACCOUNT_PAT};
 use minirunner_core::timeutil::{now_unix, year_month};
 
-type Fleet = Engine<CommandSpawner, JitQueue>;
+type Fleet = Engine<CommandSpawner, OnDemandJit>;
 
 struct CachedToken {
     value: String,
@@ -42,7 +41,7 @@ impl Host {
         let engine = Engine::new(
             config,
             CommandSpawner::default(),
-            JitQueue::default(),
+            OnDemandJit::default(),
             default_work_root(),
         )
         .map_err(|err| err.to_string())?;
@@ -61,7 +60,11 @@ impl Host {
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, String> {
-        self.with_engine(|engine| engine.snapshot())
+        self.with_engine(|engine| {
+            engine
+                .daemon_snapshot()
+                .unwrap_or_else(|| engine.snapshot())
+        })
     }
 
     pub fn cache_root(&self) -> Result<PathBuf, String> {
@@ -83,9 +86,11 @@ impl Host {
 
     pub fn save_config(&self, config: Config) -> Result<Snapshot, String> {
         config.validate().map_err(|err| err.to_string())?;
+        self.with_engine(|engine| engine.check_transition(&config))??;
         let held_gb = self
             .with_engine(|engine| {
-                engine.workers().len() as f64 * f64::from(engine.config().runners.container_memory_gb)
+                engine.workers().len() as f64
+                    * f64::from(engine.config().runners.container_memory_gb)
             })
             .unwrap_or(0.0);
         let reading = memory_reading();
@@ -95,6 +100,7 @@ impl Host {
         config
             .save_to_path(&self.config_path)
             .map_err(|err| err.to_string())?;
+        *self.token.lock().map_err(|e| e.to_string())? = None;
         self.with_engine(|engine| {
             engine.apply_config(config).map_err(|err| err.to_string())?;
             Ok::<_, String>(engine.snapshot())
@@ -103,7 +109,9 @@ impl Host {
 
     pub fn toggle_pause(&self) -> Result<Snapshot, String> {
         self.with_engine(|engine| {
-            let snapshot = engine.snapshot();
+            let snapshot = engine
+                .daemon_snapshot()
+                .unwrap_or_else(|| engine.snapshot());
             if snapshot.manual_pause || snapshot.draining {
                 engine.resume();
             } else {
@@ -135,6 +143,16 @@ impl Host {
     }
 
     pub async fn supervise(self: Arc<Self>) {
+        let _owner = match self.with_engine(|e| e.acquire()).and_then(|r| r) {
+            Ok(owner) => owner,
+            Err(err) => {
+                eprintln!("{err}");
+                let _ = self.with_engine(|e| e.note_publish_failure(err));
+                return;
+            }
+        };
+        let stop = default_work_root().join("stop-request");
+        let _ = std::fs::remove_file(&stop);
         let disk_path = match self.cache_root() {
             Ok(root) => {
                 let _ = std::fs::create_dir_all(&root);
@@ -151,8 +169,42 @@ impl Host {
         let mut last_jobs = 0u64;
         let mut last_cache = 0u64;
         loop {
+            if stop.exists() {
+                self.request_quit();
+            }
             if self.quitting() {
-                break;
+                let _ = self.with_engine(|e| e.begin_shutdown());
+                if self.with_engine(|e| e.workers().is_empty()).unwrap_or(true) {
+                    self.publish_offline().await;
+                    let _ = std::fs::remove_file(&stop);
+                    break;
+                }
+            }
+            match Config::load_path(&self.config_path)
+                .map_err(|e| e.to_string())
+                .and_then(|config| self.with_engine(|engine| engine.reload_controls(config))?)
+            {
+                Ok(true) => {
+                    if let Ok(mut cache) = self.token.lock() {
+                        *cache = None;
+                    }
+                    last_jobs = 0;
+                    last_billing = 0;
+                }
+                Err(err) => {
+                    let _ = self.with_engine(|engine| {
+                        engine.pause();
+                        engine.note_publish_failure(err);
+                    });
+                }
+                _ => {}
+            }
+            if !self
+                .with_engine(|e| e.config().onboarding_completed || !e.workers().is_empty())
+                .unwrap_or(false)
+            {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
             }
             let interval = self
                 .with_engine(|engine| engine.config().scaling.poll_interval_sec.max(1))
@@ -172,20 +224,38 @@ impl Host {
                 self.refresh_cache(sample.disk_free_gb).await;
                 last_cache = now;
             }
-            self.prefetch_jit().await;
-            let publish_plan = self.with_engine(|engine| {
-                engine
-                    .tick(TickInput {
-                        now,
-                        sample,
-                        events: Vec::new(),
-                    })
-                    .publish
-            });
+            let Ok(config) = self.with_engine(|e| e.config().clone()) else {
+                break;
+            };
+            let client = self
+                .access_token(&config)
+                .await
+                .and_then(|t| github_client(t, &config));
+            let publish_plan =
+                minirunner_core::engine::lifecycle::cycle(&self.engine, &config, client, sample)
+                    .await;
+            if let Err(err) = &publish_plan {
+                let _ = self.with_engine(|e| e.note_publish_failure(err.clone()));
+            }
             if let Ok(Some((payload, reason))) = publish_plan {
                 self.publish(payload, reason).await;
             }
-            tokio::time::sleep(Duration::from_secs(interval)).await;
+            if let Err(err) = self
+                .with_engine(|e| e.publish_snapshot().map_err(|err| err.to_string()))
+                .and_then(|r| r)
+            {
+                eprintln!("snapshot: {err}");
+            }
+            if self.quitting() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            for _ in 0..interval {
+                if self.quitting() || stop.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
     }
 
@@ -265,8 +335,8 @@ impl Host {
                     .map_err(|err| err.to_string())?
                     .filter(|value| !value.trim().is_empty())
                     .ok_or_else(|| "GitHub App private key is not in the Keychain".to_string())?;
-                let jwt =
-                    mint_app_jwt(&config.github.app_id, &key, now).map_err(|err| err.to_string())?;
+                let jwt = mint_app_jwt(&config.github.app_id, &key, now)
+                    .map_err(|err| err.to_string())?;
                 let transport = ReqwestTransport::new("app-jwt").map_err(|err| err.to_string())?;
                 let (token, expires) =
                     exchange_installation_token(&transport, &config.github.installation_id, &jwt)
@@ -310,21 +380,18 @@ impl Host {
         let Ok(client) = github_client(token, &config) else {
             return;
         };
-        let jobs = client.list_recent_jobs().await.unwrap_or_default();
+        let Ok(Ok(jobs)) =
+            tokio::time::timeout(Duration::from_secs(8), client.list_recent_jobs()).await
+        else {
+            return;
+        };
         let _ = self.with_engine(|engine| engine.ingest_remote_jobs(&jobs, now_unix()));
     }
 
     async fn refresh_cache(&self, disk_free_gb: f64) {
         let Ok((root, prefixes)) = self.with_engine(|engine| {
             let root = engine.config().cache_root();
-            let busy = engine.workers().iter().any(|worker| {
-                matches!(
-                    worker.state,
-                    minirunner_core::runner::WorkerState::Busy
-                        | minirunner_core::runner::WorkerState::Draining
-                )
-            });
-            let prefixes = if busy { vec![root.clone()] } else { Vec::new() };
+            let prefixes = engine.active_cache_paths();
             (root, prefixes)
         }) else {
             return;
@@ -344,47 +411,6 @@ impl Host {
                 engine.note_publish_failure(err.to_string());
             }
         });
-    }
-
-    async fn prefetch_jit(&self) {
-        let Ok((config, queued, kinds)) = self.with_engine(|engine| {
-            let kinds = match engine.config().runners.os_mode {
-                OsMode::Linux => vec![WorkerOs::Linux, WorkerOs::Linux],
-                OsMode::Macos => vec![WorkerOs::Macos, WorkerOs::Macos],
-                OsMode::Both => vec![WorkerOs::Linux, WorkerOs::Macos],
-            };
-            (engine.config().clone(), engine.queued_jit(), kinds)
-        }) else {
-            return;
-        };
-        if queued >= 2 {
-            return;
-        }
-        let Ok(token) = self.access_token(&config).await else {
-            return;
-        };
-        let Ok(client) = github_client(token, &config) else {
-            return;
-        };
-        for (index, os) in kinds.into_iter().take(2 - queued).enumerate() {
-            let request = JitRequest {
-                name: format!("minirunner-{}-{index}", now_unix()),
-                labels: runner_labels(&config.local_label(), os),
-                runner_group_id: 1,
-                work_folder: "_work".into(),
-            };
-            match client.generate_jitconfig(&request).await {
-                Ok(jit) => {
-                    let _ = self.with_engine(|engine| engine.push_jit(jit.encoded_jit_config));
-                }
-                Err(err) => {
-                    let _ = self.with_engine(|engine| {
-                        engine.note_publish_failure(format!("jit config: {err}"));
-                    });
-                    break;
-                }
-            }
-        }
     }
 
     fn refresh_flags(&self) {

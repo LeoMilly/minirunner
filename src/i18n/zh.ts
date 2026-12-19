@@ -109,6 +109,7 @@ export const zh: Catalog = {
   includedMinutes: "GitHub 包含分钟数",
   usageUnavailable: "无法获取用量",
   minutes: "{used} / {included} 分钟",
+  netCompute: "Actions 折后计算费用",
   billingHint: "用量低于 GitHub Free 上限时，溢出使用该标签。达到上限后，由下一个 label 提供商接手。不需要第三方 API 密钥。",
   githubConnection: "GitHub 连接",
   syncOk: "成功",

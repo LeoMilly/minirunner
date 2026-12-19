@@ -43,6 +43,7 @@ impl UpsertOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BillingUsage {
     Available {
+        net_amount: Option<f64>,
         used_minutes: f64,
         included_minutes: f64,
         percent: f64,
@@ -273,6 +274,7 @@ pub fn parse_billing_usage(body: &str, included_minutes: f64) -> Result<BillingU
             });
         }
         return Ok(BillingUsage::Available {
+            net_amount: None,
             used_minutes: used,
             included_minutes: included,
             percent: used / included * 100.0,
@@ -284,6 +286,8 @@ pub fn parse_billing_usage(body: &str, included_minutes: f64) -> Result<BillingU
         ));
     };
     let mut used = 0.0;
+    let mut net_amount = Some(0.0);
+    let mut has_minutes = false;
     for item in items {
         let product = item
             .get("product")
@@ -301,13 +305,19 @@ pub fn parse_billing_usage(body: &str, included_minutes: f64) -> Result<BillingU
             || sku.to_ascii_lowercase().contains("action");
         let is_minutes = unit.to_ascii_lowercase().contains("minute") || unit.is_empty();
         if is_actions && is_minutes {
+            has_minutes = true;
+            net_amount = net_amount
+                .zip(item["netAmount"].as_f64())
+                .map(|(sum, value)| sum + value);
             used += item
                 .get("quantity")
+                .or_else(|| item.get("grossQuantity"))
                 .and_then(|value| value.as_f64())
                 .unwrap_or(0.0);
         }
     }
     Ok(BillingUsage::Available {
+        net_amount: if has_minutes { net_amount } else { None },
         used_minutes: used,
         included_minutes,
         percent: used / included_minutes * 100.0,
@@ -380,7 +390,11 @@ pub async fn upsert_variable<T: HttpTransport>(
     name: &str,
     value: &str,
 ) -> Result<UpsertOutcome, GithubError> {
-    let body = serde_json::json!({ "name": name, "value": value }).to_string();
+    let mut variable = serde_json::json!({ "name": name, "value": value });
+    if endpoint.scope == Scope::Org {
+        variable["visibility"] = "private".into();
+    }
+    let body = variable.to_string();
     let patch = transport
         .send(HttpRequest {
             method: "PATCH".into(),
@@ -427,6 +441,97 @@ impl<T> GithubClient<T> {
             transport,
             endpoint,
             included_minutes,
+        }
+    }
+}
+
+impl<T: HttpTransport> GithubClient<T> {
+    fn base(&self) -> String {
+        let prefix = match self.endpoint.scope {
+            Scope::Org => "orgs",
+            Scope::Repo => "repos",
+        };
+        format!("https://api.github.com/{prefix}/{}", self.endpoint.target)
+    }
+
+    async fn get(&self, url: String) -> Result<serde_json::Value, GithubError> {
+        let response = self
+            .transport
+            .send(HttpRequest {
+                method: "GET".into(),
+                url,
+                body: None,
+                bearer_override: None,
+            })
+            .await?;
+        if response.status != 200 {
+            return Err(GithubError::HttpStatus {
+                status: response.status,
+                body: response.body,
+            });
+        }
+        serde_json::from_str(&response.body).map_err(|e| GithubError::Parse(e.to_string()))
+    }
+
+    pub async fn private_group(&self) -> Result<u64, GithubError> {
+        let base = self.base();
+        match self.endpoint.scope {
+            Scope::Repo => {
+                let repo = self.get(base).await?;
+                if repo["private"] == true && repo["visibility"] == "private" {
+                    return Ok(1);
+                }
+            }
+            Scope::Org => {
+                let groups = self
+                    .get(format!("{base}/actions/runner-groups?per_page=100"))
+                    .await?;
+                if let Some(id) = groups["runner_groups"]
+                    .as_array()
+                    .and_then(|list| {
+                        list.iter().find(|g| {
+                            g["allows_public_repositories"] == false
+                                && g["visibility"] == "private"
+                                && (g["default"] == true || g["name"] == "MiniRunner")
+                        })
+                    })
+                    .and_then(|g| g["id"].as_u64())
+                {
+                    return Ok(id);
+                }
+            }
+        }
+        Err(GithubError::Auth(
+            "Expected a private repository or private-only MiniRunner/default runner group".into(),
+        ))
+    }
+
+    pub async fn runner_busy(&self, id: u64, name: &str) -> Result<Option<bool>, GithubError> {
+        let r = self
+            .get(format!("{}/actions/runners/{id}", self.base()))
+            .await?;
+        if r["name"] != name || r["status"] != "online" {
+            return Ok(None);
+        }
+        Ok(r["busy"].as_bool())
+    }
+
+    pub async fn unregister(&self, id: u64) -> Result<(), GithubError> {
+        let response = self
+            .transport
+            .send(HttpRequest {
+                method: "DELETE".into(),
+                url: format!("{}/actions/runners/{id}", self.base()),
+                body: None,
+                bearer_override: None,
+            })
+            .await?;
+        match response.status {
+            204 | 404 => Ok(()),
+            status => Err(GithubError::HttpStatus {
+                status,
+                body: response.body,
+            }),
         }
     }
 }
@@ -503,23 +608,27 @@ where
         let Some(url) = recent_jobs_url(self.endpoint.scope, &self.endpoint.target) else {
             return Ok(Vec::new());
         };
-        let response = match self
-            .transport
-            .send(HttpRequest {
-                method: "GET".into(),
-                url,
-                body: None,
-                bearer_override: None,
-            })
-            .await
-        {
-            Ok(response) => response,
-            Err(_) => return Ok(Vec::new()),
-        };
-        if response.status >= 300 {
-            return Ok(Vec::new());
+        let runs = self.get(url).await?;
+        let runs = runs["workflow_runs"]
+            .as_array()
+            .ok_or_else(|| GithubError::Parse("workflow_runs missing".into()))?;
+        let mut jobs = Vec::new();
+        for run in runs {
+            let id = run["id"]
+                .as_u64()
+                .ok_or_else(|| GithubError::Parse("run id missing".into()))?;
+            let result = self
+                .get(format!(
+                    "{}/actions/runs/{id}/jobs?per_page=100",
+                    self.base()
+                ))
+                .await?;
+            if !result["jobs"].is_array() {
+                return Err(GithubError::Parse("jobs missing".into()));
+            }
+            jobs.extend(parse_workflow_jobs(&result.to_string())?);
         }
-        Ok(parse_workflow_jobs(&response.body).unwrap_or_default())
+        Ok(jobs)
     }
 }
 
@@ -535,6 +644,7 @@ impl ReqwestTransport {
             return Err(GithubError::MissingCredentials);
         }
         let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
             .user_agent("MiniRunner/0.1")
             .build()
             .map_err(|err| GithubError::Transport(err.to_string()))?;
@@ -693,6 +803,70 @@ mod tests {
         }
     }
 
+    fn scripted(scope: Scope, responses: &[&str]) -> GithubClient<Scripted> {
+        GithubClient::new(
+            Scripted {
+                calls: Mutex::new(Vec::new()),
+                responses: Mutex::new(
+                    responses
+                        .iter()
+                        .map(|body| HttpResponse {
+                            status: 200,
+                            body: body.to_string(),
+                        })
+                        .collect(),
+                ),
+            },
+            GithubEndpoint::new(scope, "acme"),
+            2000.,
+        )
+    }
+
+    #[tokio::test]
+    async fn require_positive_private_evidence_and_online_identity() {
+        for body in [
+            r#"{"private":false,"visibility":"public"}"#,
+            r#"{"private":true,"visibility":"internal"}"#,
+            "{}",
+        ] {
+            assert!(scripted(Scope::Repo, &[body])
+                .private_group()
+                .await
+                .is_err());
+        }
+        let api = scripted(
+            Scope::Org,
+            &[
+                r#"{"runner_groups":[{"id":1,"default":true,"visibility":"all","allows_public_repositories":true},{"id":9,"name":"MiniRunner","visibility":"private","allows_public_repositories":false}]}"#,
+                r#"{"name":"mr-1","status":"offline","busy":false}"#,
+                r#"{"name":"mr-2","status":"online","busy":false}"#,
+                r#"{"name":"mr-1","status":"online","busy":true}"#,
+                r#"{"name":"mr-1","status":"online","busy":false}"#,
+            ],
+        );
+        assert_eq!(api.private_group().await.unwrap(), 9);
+        for expected in [None, None, Some(true), Some(false)] {
+            assert_eq!(api.runner_busy(1, "mr-1").await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_jobs_for_each_workflow_run() {
+        let api = scripted(
+            Scope::Repo,
+            &[
+                r#"{"workflow_runs":[{"id":11},{"id":12}]}"#,
+                r#"{"jobs":[{"id":7,"labels":["ubuntu-latest"]}]}"#,
+                r#"{"jobs":[{"id":8,"labels":["minirunner-linux"]}]}"#,
+            ],
+        );
+        let jobs = api.list_recent_jobs().await.unwrap();
+        assert_eq!(jobs.len(), 2);
+        let calls = api.transport.calls.lock().unwrap();
+        assert!(calls[1].url.ends_with("/runs/11/jobs?per_page=100"));
+        assert!(calls[2].url.ends_with("/runs/12/jobs?per_page=100"));
+    }
+
     #[test]
     fn urls_follow_org_and_repo_shapes() {
         assert_eq!(
@@ -717,16 +891,18 @@ mod tests {
     #[test]
     fn parses_billing_jit_and_jobs() {
         let usage = r#"{"usageItems":[
-            {"product":"actions","sku":"Actions Linux","quantity":400,"unitType":"minutes"},
+            {"product":"actions","sku":"Actions Linux","grossQuantity":400,"unitType":"minutes","netAmount":1.25},
             {"product":"packages","sku":"storage","quantity":2,"unitType":"gigabytes"}
         ]}"#;
         match parse_billing_usage(usage, 2_000.0).unwrap() {
             BillingUsage::Available {
                 used_minutes,
+                net_amount,
                 percent,
                 ..
             } => {
                 assert_eq!(used_minutes, 400.0);
+                assert_eq!(net_amount, Some(1.25));
                 assert!((percent - 20.0).abs() < 0.001);
             }
             other => panic!("unexpected {other:?}"),
