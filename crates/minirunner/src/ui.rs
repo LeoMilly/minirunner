@@ -340,7 +340,7 @@ fn dashboard(s: &Ui, t: tok::Theme) -> El {
         Tab::Overview => "Overview",
         Tab::Workers => "Workers",
         Tab::Cache => "Cache",
-        Tab::Router => "Router",
+        Tab::Router => "Workflow",
     };
     let mut main = col()
         .grow(1.)
@@ -396,12 +396,12 @@ fn dashboard(s: &Ui, t: tok::Theme) -> El {
                             )),
                     )
                     .child(
-                        text("Job routing")
+                        text("Workflow")
                             .font(TextStyle::new(17., 600.))
                             .color(t.text),
                     )
-                    .child(line("Local runner", &snap.mac_label, t))
-                    .child(line("GitHub Actions", &snap.overflow_label, t));
+                    .child(line("runs-on", &snap.mac_label, t))
+                    .child(line("When all slots are busy", "Queue on GitHub", t));
                 if let Some(minutes) = snap.billing_used_minutes {
                     main = main.child(line(
                         "Monthly Actions usage",
@@ -458,12 +458,22 @@ fn dashboard(s: &Ui, t: tok::Theme) -> El {
                 }
             }
             Tab::Router => {
-                main=main.child(line("Actions variable",&snap.config.router.state_variable,t))
-                    .child(line("Available on this Mac",&snap.mac_label,t))
-                    .child(line("Busy or offline",&snap.overflow_label,t))
-                    .child(text("Merge the route job into your private workflow, then use these fields on the build job.").font(type_::BODY).color(t.text_secondary).wrap())
-                    .child(text("needs: route\nruns-on: ${{ needs.route.outputs.runner }}").font(TextStyle::new(14.,500.).mono()).color(t.text))
-                    .child(button("copy","Copy workflow YAML",t,|ui,tx|{if let Some(s)=&ui.snapshot {tx.copy(s.route_yaml.clone());}}));
+                main = main
+                    .child(text(format!("runs-on: {}", snap.mac_label)).font(TextStyle::new(18., 600.).mono()).color(t.text))
+                    .child(text("Paste this line into your job. GitHub waits for an idle runner with this label.").font(type_::BODY).color(t.text_secondary).wrap())
+                    .child(button("copy-label", "Copy runs-on", t, |ui, tx| {
+                        if let Some(s) = &ui.snapshot {
+                            tx.copy(format!("runs-on: {}", s.mac_label));
+                        }
+                    }))
+                    .child(text("Advanced · Optional Router").font(TextStyle::new(17., 600.)).color(t.text))
+                    .child(text(format!("Use the Router jobs to select {} when no slot is available. GitHub-hosted jobs may incur charges.", snap.overflow_label)).font(type_::BODY).color(t.text_secondary).wrap())
+                    .child(line("Actions variable", &snap.config.router.state_variable, t))
+                    .child(button("copy-router", "Copy Router jobs YAML", t, |ui, tx| {
+                        if let Some(s) = &ui.snapshot {
+                            tx.copy(s.route_yaml.clone());
+                        }
+                    }));
             }
         }
         if let Some(error) = &snap.last_error {
@@ -505,7 +515,7 @@ fn dashboard(s: &Ui, t: tok::Theme) -> El {
                 .child(nav("cache", "Cache", s.tab == Tab::Cache, t, Tab::Cache))
                 .child(nav(
                     "router",
-                    "Router",
+                    "Workflow",
                     s.tab == Tab::Router,
                     t,
                     Tab::Router,

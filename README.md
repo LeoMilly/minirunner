@@ -6,7 +6,7 @@ A native Rune dashboard, a Rust supervisor and Linux runners on Colima.</p>
 
 ![Rune Overview with one active worker, one available slot and a limit of two](docs/screenshots/overview.png)
 
-**Can this Mac take another build?** Yes. One worker is busy and the second is online and idle. The next routed job can use `minirunner-linux`. If both slots are occupied, the workflow selects `ubuntu-latest`.
+**Can this Mac take another build?** Yes. One worker is busy and the second is online and idle. Use `runs-on: minirunner-linux` to target this Mac. When both slots are busy, GitHub queues the next job.
 
 *All seven screenshots come from the app's Rune views rendered with sample data. No live credentials or private build logs are shown.*
 
@@ -35,20 +35,23 @@ For a drag-and-drop installer, run [the packaging script](scripts/package-macos.
 
 For a repository token, grant **Administration** and **Variables** read/write access and **Actions** read access on the selected private repository. [Organization setup and configuration](docs/operations.md#configure)
 
-### 3 · Route the first build
+### 3 · Add one line to your job
 
-Open **Router → Copy workflow YAML**. For a new workflow, save the [complete example](examples/ci-workflow.yml) as `.github/workflows/ci.yml` in your private repository. For an existing workflow, merge the `route` job under `jobs` and add the following fields to each routed job.
+Choose **Workflow → Copy runs-on** and replace the job's existing `runs-on` line. For a new workflow, save the [basic example](examples/ci-workflow.yml) as `.github/workflows/ci.yml` in your private repository.
 
 ```yaml
-needs: route
-runs-on: ${{ needs.route.outputs.runner }}
+runs-on: minirunner-linux
 ```
 
-![Router showing the state variable, local and hosted labels and Copy workflow YAML](docs/screenshots/router.png)
+GitHub selects an online, idle runner with this label. Jobs queue if the Mac is offline or all runners are busy. When switching from Router, remove `route` from the job's `needs` list and delete the `route` job once nothing depends on it.
 
-The `route` job runs on GitHub and reads `MINIRUNNER_STATE`. It selects the Mac only when the local label matches, the state is fresh and a slot is free. The default timeout is five minutes. A slot is not reserved until GitHub assigns the job.
+![Workflow with Copy runs-on and the optional Router](docs/screenshots/router.png)
 
-> **Upgrading?** Replace older route jobs with the current example to remove old provider labels. GitHub-hosted routing and fallback jobs can consume included minutes or incur charges. MiniRunner does not enforce a spending cap.
+**What if four jobs arrive together?** By default, one idle runner takes a job. A second runner starts if resources allow, for up to two simultaneous jobs. GitHub assigns the remaining jobs as fresh runners come online. Arrival order is not guaranteed. Use `needs` to enforce dependencies within a workflow.
+
+### Optional · Fall back to GitHub-hosted runners
+
+Use the [Router example](examples/router-workflow.yml) if you prefer hosted capacity over waiting. **Workflow → Copy Router jobs YAML** copies the `jobs` block to merge into an existing workflow. The `route` job checks `MINIRUNNER_STATE` and selects `ubuntu-latest` if no slot is free or the state is stale. It cannot reserve slots or move already queued jobs. Routing and hosted builds can incur charges.
 
 ## Watch a job finish
 

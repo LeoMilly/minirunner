@@ -49,7 +49,9 @@ max_idle = 2
 
 ## 라우팅
 
-기존 라우팅 작업을 [최신 예제](../examples/ci-workflow.yml)로 교체하세요. 이전 외부 제공자 설정은 무시합니다. 워크플로는 `MINIRUNNER_STATE`에서 여유 슬롯, 로컬 라벨, 갱신 시간을 확인합니다. Mac을 사용할 수 없으면 지정한 GitHub 호스팅 러너로 보냅니다. 라우팅과 호스팅 빌드 모두 비용이 발생할 수 있습니다.
+기본 [워크플로](../examples/ci-workflow.yml)는 `runs-on: minirunner-linux`로 유휴 러너를 기다립니다. 아래 내용은 GitHub 호스팅 러너로 자동 전환할 때만 적용됩니다.
+
+기존 라우팅 작업을 [최신 예제](../examples/router-workflow.yml)로 교체하세요. 이전 외부 제공자 설정은 무시합니다. 워크플로는 `MINIRUNNER_STATE`에서 여유 슬롯, 로컬 라벨, 갱신 시간을 확인합니다. Mac을 사용할 수 없으면 지정한 GitHub 호스팅 러너로 보냅니다. 라우팅과 호스팅 빌드 모두 비용이 발생할 수 있습니다.
 
 ## 운영 시 주의할 점
 

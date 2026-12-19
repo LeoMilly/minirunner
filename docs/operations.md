@@ -49,7 +49,9 @@ For optional login startup, install the app in Applications and copy [the Launch
 
 ## Routing
 
-Replace older route jobs with the [current example](../examples/ci-workflow.yml). Legacy external provider entries are ignored. The workflow checks free slots, the local label and the timestamp in `MINIRUNNER_STATE`. It uses the configured GitHub-hosted fallback when the Mac is unavailable. Both routing and hosted builds can incur charges.
+The [default workflow](../examples/ci-workflow.yml) uses `runs-on: minirunner-linux` and waits for an idle runner. The following applies only to optional hosted fallback.
+
+Replace older route jobs with the [current example](../examples/router-workflow.yml). Legacy external provider entries are ignored. The workflow checks free slots, the local label and the timestamp in `MINIRUNNER_STATE`. It uses the configured GitHub-hosted fallback when the Mac is unavailable. Both routing and hosted builds can incur charges.
 
 ## Runner operations
 

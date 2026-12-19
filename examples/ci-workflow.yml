@@ -5,59 +5,14 @@ on:
     branches: [main]
   pull_request:
 
-# MiniRunner route job. Paste this into a private repository workflow.
-# Jobs that should follow the router need `needs: route` and `runs-on: ${{ needs.route.outputs.runner }}`.
-# Provider priority:
-# 1. Mac mini [local] runs-on: minirunner-linux
-# 2. GitHub Actions [github_free] runs-on: ubuntu-latest
+permissions:
+  contents: read
+
 jobs:
-  route:
-    name: route
-    runs-on: ubuntu-latest
-    outputs:
-      runner: ${{ steps.pick.outputs.runner }}
-    steps:
-      - name: Private repositories only
-        run: |
-          if [ "${{ github.event.repository.private }}" != "true" ]; then
-            echo "MiniRunner refuses public repositories."
-            exit 1
-          fi
-      - name: Pick runner from MINIRUNNER_STATE
-        id: pick
-        env:
-          MINIRUNNER_STATE: ${{ vars.MINIRUNNER_STATE }}
-          OFFLINE_TIMEOUT_SEC: "300"
-          MAC_LABEL: "minirunner-linux"
-          FALLBACK_LABEL: "ubuntu-latest"
-        run: |
-          python3 - <<'PY'
-          import json, os, time
-          raw = os.environ.get("MINIRUNNER_STATE", "").strip()
-          timeout = int(os.environ.get("OFFLINE_TIMEOUT_SEC", "300"))
-          mac_default = os.environ.get("MAC_LABEL", "")
-          fallback = os.environ.get("FALLBACK_LABEL", "ubuntu-latest")
-          runner = fallback
-          try:
-              state = json.loads(raw) if raw else {}
-              updated = int(state.get("updated_at") or 0)
-              age = time.time() - updated
-              free_slots = int(state.get("free_slots") or 0)
-              mac = state.get("mac_label")
-              if raw and 0 <= age <= timeout and free_slots > 0 and mac == mac_default:
-                  runner = mac
-              else:
-                  runner = fallback
-          except Exception:
-              runner = fallback
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-              handle.write(f"runner={runner}\n")
-          PY
   build:
-    name: build
-    needs: route
-    runs-on: ${{ needs.route.outputs.runner }}
+    if: github.event.repository.private
+    runs-on: minirunner-linux
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: echo "MiniRunner routed this job to $RUNNER_NAME"
+        run: echo "Running on $RUNNER_NAME"
