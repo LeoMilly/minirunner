@@ -62,6 +62,7 @@ pub struct EnvironmentProbe {
     pub os_name: String,
     pub os_version: String,
     pub ram_gb: f64,
+    pub available_ram_gb: f64,
     pub disk_free_gb: f64,
     pub disk_total_gb: f64,
     pub docker_installed: bool,
@@ -70,6 +71,9 @@ pub struct EnvironmentProbe {
     pub orbstack_installed: bool,
     pub orbstack_running: bool,
     pub orbstack_detail: String,
+    pub colima_installed: bool,
+    pub colima_running: bool,
+    pub colima_detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -205,9 +209,25 @@ pub fn assess_connection(github: &GithubConfig, evidence: &ConnectionEvidence) -
     }
 }
 
+/// CPU count and memory GiB for `colima start` on this Mac.
+/// VM memory comes from RAM that is available right now, leaving 1 GB unused.
+pub fn colima_vm_size(ram_gb: f64, available_gb: f64) -> (u32, u32) {
+    let memory = ((available_gb - 1.0).floor() as i64).clamp(1, 64) as u32;
+    let cpus = if ram_gb >= 24.0 {
+        10
+    } else if ram_gb >= 16.0 {
+        8
+    } else if ram_gb >= 8.0 {
+        4
+    } else {
+        2
+    };
+    (cpus, memory)
+}
+
 pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
     let mut tips = Vec::new();
-    let runtime_ready = probe.docker_running || probe.orbstack_running;
+    let runtime_ready = probe.colima_running || probe.docker_running || probe.orbstack_running;
     let os_health = if probe.os_name == "macos" {
         "ok"
     } else {
@@ -225,20 +245,20 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
         );
     }
 
-    let (ram_health, ram_detail) = if probe.ram_gb >= 16.0 {
-        ("ok", format!("{:.1} GB", probe.ram_gb))
-    } else if probe.ram_gb >= 8.0 {
-        tips.push(
-            "This machine has under 16 GB of RAM. Keep container memory times concurrency inside the free RAM."
-                .into(),
-        );
-        (
-            "warn",
-            format!("{:.1} GB, under the 16 GB recommendation", probe.ram_gb),
-        )
-    } else {
+    let ram_detail = format!(
+        "{:.1} GB total, {:.1} GB available",
+        probe.ram_gb, probe.available_ram_gb
+    );
+    let (ram_health, ram_detail) = if probe.ram_gb < 8.0 {
         tips.push("RAM is under 8 GB. Use one small worker.".into());
-        ("bad", format!("{:.1} GB", probe.ram_gb))
+        ("bad", ram_detail)
+    } else if probe.available_ram_gb < 4.0 || probe.ram_gb < 16.0 {
+        tips.push(
+            "Worker memory is limited by available RAM, after the OS and other apps.".into(),
+        );
+        ("warn", ram_detail)
+    } else {
+        ("ok", ram_detail)
     };
 
     let (disk_health, disk_detail) = if probe.disk_free_gb >= 25.0 {
@@ -272,6 +292,14 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
         )
     };
 
+    let colima = runtime_card(
+        "colima",
+        "Colima",
+        probe.colima_installed,
+        probe.colima_running,
+        &probe.colima_detail,
+        runtime_ready,
+    );
     let docker = runtime_card(
         "docker",
         "Docker",
@@ -289,14 +317,14 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
         runtime_ready,
     );
     if !runtime_ready {
-        if !probe.docker_installed && !probe.orbstack_installed {
+        if !probe.colima_installed && !probe.docker_installed && !probe.orbstack_installed {
             tips.push(
-                "Install Docker Desktop or OrbStack, start it, then check again. Linux workers need one of them."
+                "Install Colima, start it, then check again. Linux workers need Colima, Docker Desktop, or OrbStack."
                     .into(),
             );
         } else {
             tips.push(
-                "Start Docker Desktop or OrbStack, then check again. The daemon is installed but not running."
+                "Start Colima, Docker Desktop, or OrbStack, then check again. The daemon is installed but not running."
                     .into(),
             );
         }
@@ -327,6 +355,7 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
                 health: disk_health.into(),
                 detail: disk_detail,
             },
+            colima,
             docker,
             orbstack,
         ],
@@ -474,11 +503,20 @@ mod tests {
     }
 
     #[test]
+    fn colima_vm_leaves_headroom_on_a_16_gb_mac() {
+        assert_eq!(colima_vm_size(16.0, 13.0), (8, 12));
+        assert_eq!(colima_vm_size(16.0, 5.4), (8, 4));
+        assert_eq!(colima_vm_size(12.0, 9.0), (4, 8));
+        assert_eq!(colima_vm_size(32.0, 29.0), (10, 28));
+    }
+
+    #[test]
     fn environment_cards_follow_ram_disk_and_container_runtime() {
         let ready = assess_environment(&EnvironmentProbe {
             os_name: "macos".into(),
             os_version: "15.2".into(),
             ram_gb: 16.0,
+            available_ram_gb: 10.0,
             disk_free_gb: 40.0,
             disk_total_gb: 256.0,
             docker_installed: true,
@@ -487,6 +525,9 @@ mod tests {
             orbstack_installed: false,
             orbstack_running: false,
             orbstack_detail: String::new(),
+            colima_installed: false,
+            colima_running: false,
+            colima_detail: String::new(),
         });
         assert!(ready
             .cards
@@ -497,11 +538,16 @@ mod tests {
             .cards
             .iter()
             .any(|card| card.id == "orbstack" && card.health == "ok"));
+        assert!(ready
+            .cards
+            .iter()
+            .any(|card| card.id == "colima" && card.health == "ok"));
 
         let stopped = assess_environment(&EnvironmentProbe {
             os_name: "macos".into(),
             os_version: "15.2".into(),
             ram_gb: 16.0,
+            available_ram_gb: 10.0,
             disk_free_gb: 40.0,
             disk_total_gb: 256.0,
             docker_installed: true,
@@ -510,6 +556,9 @@ mod tests {
             orbstack_installed: false,
             orbstack_running: false,
             orbstack_detail: String::new(),
+            colima_installed: false,
+            colima_running: false,
+            colima_detail: String::new(),
         });
         assert!(stopped
             .cards
@@ -524,6 +573,7 @@ mod tests {
             os_name: "linux".into(),
             os_version: "6.8".into(),
             ram_gb: 7.5,
+            available_ram_gb: 2.0,
             disk_free_gb: 10.0,
             disk_total_gb: 40.0,
             docker_installed: false,
@@ -532,6 +582,9 @@ mod tests {
             orbstack_installed: false,
             orbstack_running: false,
             orbstack_detail: String::new(),
+            colima_installed: false,
+            colima_running: false,
+            colima_detail: String::new(),
         });
         assert!(missing
             .cards
@@ -548,7 +601,7 @@ mod tests {
         assert!(missing
             .tips
             .iter()
-            .any(|tip| tip.contains("Install Docker Desktop")));
+            .any(|tip| tip.contains("Install Colima")));
         assert!(missing.tips.iter().any(|tip| tip.contains("12 GB")));
         assert!(missing.tips.iter().any(|tip| tip.contains("macOS")));
 
@@ -556,6 +609,7 @@ mod tests {
             os_name: "macos".into(),
             os_version: "14.0".into(),
             ram_gb: 12.0,
+            available_ram_gb: 6.0,
             disk_free_gb: 18.0,
             disk_total_gb: 256.0,
             docker_installed: false,
@@ -564,6 +618,9 @@ mod tests {
             orbstack_installed: true,
             orbstack_running: true,
             orbstack_detail: "OrbStack is running".into(),
+            colima_installed: false,
+            colima_running: false,
+            colima_detail: String::new(),
         });
         assert!(tight
             .cards
@@ -576,6 +633,6 @@ mod tests {
         assert!(tight
             .tips
             .iter()
-            .all(|tip| !tip.contains("Docker Desktop or OrbStack, start")));
+            .all(|tip| !tip.contains("Start Colima, Docker Desktop, or OrbStack")));
     }
 }

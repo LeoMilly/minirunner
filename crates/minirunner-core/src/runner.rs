@@ -74,6 +74,7 @@ pub struct Worker {
     pub job_started_unix: Option<u64>,
     pub handle: String,
     pub restart_when_done: bool,
+    pub runtime: LinuxRuntime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,16 +242,41 @@ pub struct CommandSpawner {
 impl Default for CommandSpawner {
     fn default() -> Self {
         Self {
-            docker_bin: "docker".into(),
+            docker_bin: resolve_tool("docker"),
         }
     }
+}
+
+pub fn resolve_tool(name: &str) -> String {
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let path = std::path::Path::new(dir).join(name);
+        if path.is_file() {
+            return path.display().to_string();
+        }
+    }
+    name.to_string()
+}
+
+fn docker_args(runtime: LinuxRuntime, args: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(context) = runtime.docker_context() {
+        out.push("--context".into());
+        out.push(context.into());
+    }
+    out.extend(args.iter().map(|arg| (*arg).to_string()));
+    out
 }
 
 impl Spawner for CommandSpawner {
     fn spawn(&mut self, plan: &LaunchPlan) -> Result<Spawned, RunnerError> {
         match plan {
             LaunchPlan::Linux(linux) => {
-                let args = docker_run_args(linux);
+                let mut args = Vec::new();
+                if let Some(context) = linux.runtime.docker_context() {
+                    args.push("--context".into());
+                    args.push(context.into());
+                }
+                args.extend(docker_run_args(linux));
                 let output = Command::new(&self.docker_bin)
                     .args(&args)
                     .output()
@@ -300,7 +326,10 @@ impl Spawner for CommandSpawner {
                 };
                 let name = format!("minirunner-{}", worker.id);
                 let status = Command::new(&self.docker_bin)
-                    .args([action, "-t", "30", &name])
+                    .args(docker_args(
+                        worker.runtime,
+                        &[action, "-t", "30", &name],
+                    ))
                     .status()
                     .map_err(|err| RunnerError::Spawn(err.to_string()))?;
                 if !status.success() {
@@ -346,7 +375,10 @@ impl Spawner for CommandSpawner {
             WorkerOs::Linux => {
                 let name = format!("minirunner-{}", worker.id);
                 let output = Command::new(&self.docker_bin)
-                    .args(["inspect", "-f", "{{.State.Running}}", &name])
+                    .args(docker_args(
+                        worker.runtime,
+                        &["inspect", "-f", "{{.State.Running}}", &name],
+                    ))
                     .output();
                 matches!(output, Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
             }
@@ -621,6 +653,7 @@ mod tests {
             job_started_unix: None,
             handle: format!("mock-{id}"),
             restart_when_done: false,
+            runtime: LinuxRuntime::Colima,
         }
     }
 

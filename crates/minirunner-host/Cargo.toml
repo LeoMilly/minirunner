@@ -1,0 +1,12 @@
+[package]
+name = "minirunner-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "MiniRunner host services shared by the CLI and the UI: install, environment, launch agent, and the supervisor"
+
+[dependencies]
+minirunner-core = { path = "../minirunner-core" }
+serde = { workspace = true }
+tokio = { workspace = true }

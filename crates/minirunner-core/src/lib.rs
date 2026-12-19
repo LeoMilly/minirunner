@@ -1,5 +1,5 @@
 //! MiniRunner core. This crate has no Tauri or macOS-only dependencies so
-//! `cargo test` runs on Linux CI and on a Mac mini.
+//! `cargo test` runs on Linux CI and on a Mac.
 
 pub mod cache;
 pub mod config;

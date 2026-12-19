@@ -29,11 +29,14 @@ use tauri::{
 
 type Fleet = Engine<CommandSpawner, JitQueue>;
 
+mod i18n;
+
 #[macro_use]
 mod commands_setup;
 
 use commands_setup::{
-    check_environment, detect_github_installation, launch_agent_status, set_launch_agent,
+    check_environment, detect_github_installation, install_colima, launch_agent_status,
+    set_launch_agent,
     start_github_manifest_flow, test_github_connection,
 };
 
@@ -46,6 +49,8 @@ struct TrayText {
     status: MenuItem<Wry>,
     resources: MenuItem<Wry>,
     pause: MenuItem<Wry>,
+    open: MenuItem<Wry>,
+    quit: MenuItem<Wry>,
 }
 
 struct AppState {
@@ -53,6 +58,7 @@ struct AppState {
     secrets: Arc<Mutex<Box<dyn SecretStore>>>,
     token: Arc<Mutex<Option<CachedToken>>>,
     ui: Arc<Mutex<Option<TrayText>>>,
+    locale: Arc<Mutex<String>>,
     config_path: PathBuf,
     quitting: Arc<AtomicBool>,
 }
@@ -83,9 +89,11 @@ pub fn run() {
             launch_agent_status,
             set_launch_agent,
             check_environment,
+            install_colima,
             start_github_manifest_flow,
             detect_github_installation,
-            test_github_connection
+            test_github_connection,
+            set_ui_locale
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -145,6 +153,7 @@ fn build_state() -> AppState {
         secrets: Arc::new(Mutex::new(secrets)),
         token: Arc::new(Mutex::new(None)),
         ui: Arc::new(Mutex::new(None)),
+        locale: Arc::new(Mutex::new(i18n::load_locale())),
         config_path,
         quitting: Arc::new(AtomicBool::new(false)),
     }
@@ -163,12 +172,21 @@ fn load_config(path: &std::path::Path) -> (Config, Option<String>) {
     }
 }
 
+fn current_locale(app: &AppHandle) -> String {
+    app.state::<AppState>()
+        .locale
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_else(|_| "en".to_string())
+}
+
 fn install_tray(app: &AppHandle) -> tauri::Result<()> {
-    let status = MenuItem::with_id(app, "status", "Workers", false, None::<&str>)?;
-    let resources = MenuItem::with_id(app, "resources", "CPU · RAM · Disk", false, None::<&str>)?;
-    let pause = MenuItem::with_id(app, "pause", "Pause", true, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", "Open Dashboard", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let copy = i18n::tray_copy(&current_locale(app), "0/0", 0, 0.0, 0.0, 0.0);
+    let status = MenuItem::with_id(app, "status", copy.workers, false, None::<&str>)?;
+    let resources = MenuItem::with_id(app, "resources", copy.resources, false, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause", copy.pause, true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", copy.open, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", copy.quit, true, None::<&str>)?;
     let sep_a = PredefinedMenuItem::separator(app)?;
     let sep_b = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(
@@ -199,6 +217,8 @@ fn install_tray(app: &AppHandle) -> tauri::Result<()> {
             status,
             resources,
             pause,
+            open,
+            quit,
         });
     }
     Ok(())
@@ -300,12 +320,17 @@ fn emit_snapshot(app: &AppHandle) {
 fn refresh_tray(app: &AppHandle, snapshot: &Snapshot) {
     let running = snapshot.active_slots + snapshot.idle_slots;
     let title = format!("{running}/{}", snapshot.max_concurrent);
+    let copy = i18n::tray_copy(
+        &current_locale(app),
+        &title,
+        snapshot.free_slots,
+        snapshot.cpu_percent,
+        snapshot.mem_used_percent,
+        snapshot.disk_free_gb,
+    );
     if let Some(tray) = app.tray_by_id("main") {
-        let _ = tray.set_title(Some(title.clone()));
-        let _ = tray.set_tooltip(Some(format!(
-            "MiniRunner {title} · CPU {:.0}% · RAM {:.0}% · {:.0} GB free",
-            snapshot.cpu_percent, snapshot.mem_used_percent, snapshot.disk_free_gb
-        )));
+        let _ = tray.set_title(Some(title));
+        let _ = tray.set_tooltip(Some(copy.tooltip));
     }
     let ui = app.state::<AppState>().ui.clone();
     let Ok(ui) = ui.lock() else {
@@ -314,19 +339,16 @@ fn refresh_tray(app: &AppHandle, snapshot: &Snapshot) {
     let Some(ui) = ui.as_ref() else {
         return;
     };
-    let _ = ui
-        .status
-        .set_text(format!("Workers {title} · free {}", snapshot.free_slots));
-    let _ = ui.resources.set_text(format!(
-        "CPU {:.0}% · RAM {:.0}% · Disk {:.0} GB free",
-        snapshot.cpu_percent, snapshot.mem_used_percent, snapshot.disk_free_gb
-    ));
+    let _ = ui.status.set_text(copy.workers);
+    let _ = ui.resources.set_text(copy.resources);
     let label = if snapshot.manual_pause || snapshot.draining {
-        "Resume"
+        copy.resume
     } else {
-        "Pause"
+        copy.pause
     };
     let _ = ui.pause.set_text(label);
+    let _ = ui.open.set_text(copy.open);
+    let _ = ui.quit.set_text(copy.quit);
 }
 
 async fn toggle_pause(app: AppHandle) {
@@ -643,12 +665,37 @@ async fn prefetch_jit(app: &AppHandle) {
 }
 
 #[tauri::command]
+fn set_ui_locale(app: AppHandle, locale: String) -> Result<(), String> {
+    let locale = i18n::known_locale(&locale).unwrap_or("en").to_string();
+    if let Some(parent) = i18n::locale_path().parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(i18n::locale_path(), &locale);
+    if let Ok(mut stored) = app.state::<AppState>().locale.lock() {
+        *stored = locale;
+    }
+    if let Ok(snapshot) = with_fleet(&app, |engine| engine.snapshot()) {
+        refresh_tray(&app, &snapshot);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn snapshot(app: AppHandle) -> Result<Snapshot, String> {
     with_fleet(&app, |engine| engine.snapshot())
 }
 
 pub(crate) async fn persist_config(app: &AppHandle, config: Config) -> Result<Snapshot, String> {
     config.validate().map_err(|err| err.to_string())?;
+    let held_gb = with_fleet(app, |engine| {
+        engine.workers().len() as f64 * f64::from(engine.config().runners.container_memory_gb)
+    })?;
+    let reading = minirunner_core::monitor::memory_reading();
+    if let Some(message) =
+        minirunner_core::config::memory_budget_error(&config, reading.available_gb, held_gb)
+    {
+        return Err(message);
+    }
     let path = app.state::<AppState>().config_path.clone();
     config.save_to_path(&path).map_err(|err| err.to_string())?;
     let planned = with_fleet(app, |engine| {
@@ -741,6 +788,7 @@ async fn emergency_drain(app: AppHandle) -> Result<Snapshot, String> {
                         _ => PressureLevel::Normal,
                     },
                     mem_used_percent: current.mem_used_percent,
+                    available_memory_gb: 0.0,
                     disk_free_gb: current.disk_free_gb,
                     disk_total_gb: current.disk_total_gb,
                     user_active: current.user_active,

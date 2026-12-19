@@ -11,7 +11,7 @@ use thiserror::Error;
 use crate::cache::{
     apply_deletions, gb_to_bytes, plan_eviction, CacheError, CacheRecord, EvictConfig, EvictPlan,
 };
-use crate::config::{Config, ConfigError, Provider, ProviderKind};
+use crate::config::{linux_memory_cap_gb, Config, ConfigError, Provider, ProviderKind};
 use crate::github::BillingUsage;
 use crate::monitor::{HysteresisController, PauseReason, Sample, ScaleDirective};
 use crate::router::{select_overflow, PublishPlanner, PublishReason, RouterPayload, SyncRecord};
@@ -279,6 +279,16 @@ where
         &self.workers
     }
 
+    fn memory_slots(&self, sample: &Sample) -> u32 {
+        if sample.available_memory_gb <= 0.0 {
+            return self.config.runners.max_concurrent;
+        }
+        let held_gb = self.workers.len() as f64 * f64::from(self.config.runners.container_memory_gb);
+        let cap = linux_memory_cap_gb(sample.available_memory_gb, held_gb);
+        let per = self.config.runners.container_memory_gb.max(1);
+        cap / per
+    }
+
     pub fn spawner(&self) -> &S {
         &self.spawner
     }
@@ -386,13 +396,14 @@ where
         }
         self.last_directive = directive.clone();
 
+        let configured_cap = if directive.accept_jobs() {
+            directive.max_concurrent()
+        } else {
+            self.config.runners.max_concurrent
+        };
         let goal = FleetGoal {
             accept_jobs: directive.accept_jobs(),
-            max_concurrent: if directive.accept_jobs() {
-                directive.max_concurrent()
-            } else {
-                self.config.runners.max_concurrent
-            },
+            max_concurrent: configured_cap.min(self.memory_slots(&input.sample)),
             min_idle: self.config.runners.min_idle,
             max_idle: self.config.runners.max_idle,
             os_mode: self.config.runners.os_mode,
@@ -803,6 +814,7 @@ where
             job_started_unix: None,
             handle: spawned.handle,
             restart_when_done: false,
+            runtime: self.config.runners.linux_runtime,
         })
     }
 }
@@ -842,7 +854,6 @@ mod tests {
     use super::*;
     use crate::cache::CacheKind;
     use crate::github::RemoteJob;
-    use crate::monitor::PressureLevel;
     use crate::runner::{MockSpawner, StaticJit, StopMode};
 
     fn engine_in(dir: &std::path::Path, config: Config) -> Engine<MockSpawner, StaticJit> {
@@ -1130,6 +1141,16 @@ mod tests {
         let (_, reason) = heartbeat.publish.expect("heartbeat");
         assert_eq!(reason, PublishReason::Heartbeat);
         assert_eq!(heartbeat.free_slots, 1);
-        let _ = PressureLevel::Normal;
+    }
+
+    #[test]
+    fn low_available_memory_blocks_another_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine_in(dir.path(), Config::default());
+        let mut tight = Sample::healthy(6_000);
+        tight.available_memory_gb = 5.0;
+        let tick = engine.tick(input(6_000, tight, vec![]));
+        assert!(tick.spawned.is_empty());
+        assert_eq!(engine.workers().len(), 0);
     }
 }

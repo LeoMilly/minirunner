@@ -50,6 +50,8 @@ pub struct Sample {
     pub cpu_percent: f32,
     pub mem_pressure: PressureLevel,
     pub mem_used_percent: f32,
+    /// Memory macOS can still give to new work, after the OS and other apps.
+    pub available_memory_gb: f64,
     pub disk_free_gb: f64,
     pub disk_total_gb: f64,
     pub user_active: bool,
@@ -62,6 +64,7 @@ impl Sample {
             cpu_percent: 12.0,
             mem_pressure: PressureLevel::Normal,
             mem_used_percent: 35.0,
+            available_memory_gb: 64.0,
             disk_free_gb: 80.0,
             disk_total_gb: 256.0,
             user_active: false,
@@ -282,10 +285,86 @@ fn parse_free_percentage(lower: &str) -> Option<f64> {
     number.parse().ok()
 }
 
-pub fn total_memory_gb() -> f64 {
+const GIB: f64 = 1_073_741_824.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemoryReading {
+    pub total_gb: f64,
+    /// Free and reclaimable memory. This already excludes what the OS and other apps hold.
+    pub available_gb: f64,
+}
+
+pub fn memory_reading() -> MemoryReading {
     let mut system = System::new();
     system.refresh_memory();
-    system.total_memory() as f64 / 1_073_741_824.0
+    let total_gb = system.total_memory() as f64 / GIB;
+    MemoryReading {
+        total_gb,
+        available_gb: measured_available_gb(&system, total_gb),
+    }
+}
+
+/// Memory a new worker can still take. On macOS this follows `memory_pressure`,
+/// because sysinfo reports 0 available once the compressor holds more pages than
+/// the free and inactive queues.
+fn measured_available_gb(system: &System, total_gb: f64) -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(output) = command_output("memory_pressure", &["-Q"]) {
+            if let Some(percent) = parse_free_percentage(&output.to_ascii_lowercase()) {
+                return (total_gb * percent / 100.0).max(0.0);
+            }
+        }
+        if let Some(output) = command_output("vm_stat", &[]) {
+            if let Some(gb) = vm_stat_available_gb(&output) {
+                return gb;
+            }
+        }
+    }
+    let reported = system.available_memory() as f64 / GIB;
+    if reported > 0.0 {
+        reported
+    } else {
+        (total_gb - system.used_memory() as f64 / GIB).max(0.0)
+    }
+}
+
+fn vm_stat_available_gb(output: &str) -> Option<f64> {
+    let mut page_size = 4096.0;
+    if let Some(start) = output.find("page size of ") {
+        let digits: String = output[start + "page size of ".len()..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        if let Ok(size) = digits.parse::<f64>() {
+            page_size = size;
+        }
+    }
+    let mut pages = 0.0;
+    let mut found = false;
+    for line in output.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "pages free" | "pages inactive" | "pages speculative" | "pages purgeable"
+        ) {
+            let digits: String = value.chars().filter(|ch| ch.is_ascii_digit()).collect();
+            pages += digits.parse::<f64>().ok()?;
+            found = true;
+        }
+    }
+    found.then_some(pages * page_size / GIB)
+}
+
+pub fn total_memory_gb() -> f64 {
+    memory_reading().total_gb
+}
+
+pub fn available_memory_gb() -> f64 {
+    memory_reading().available_gb
 }
 
 pub fn disk_usage_gb(path: &std::path::Path) -> Option<(f64, f64)> {
@@ -393,11 +472,14 @@ impl LiveProbe {
         } else {
             (used as f64 / total as f64 * 100.0) as f32
         };
+        let total_gb = total as f64 / GIB;
+        let available_memory_gb = measured_available_gb(&self.system, total_gb);
         let (disk_free_gb, disk_total_gb) = disk_usage_gb(&self.disk_path).unwrap_or((0.0, 0.0));
         Sample {
             cpu_percent: self.system.global_cpu_usage(),
             mem_pressure: sample_memory_pressure(mem_used_percent),
             mem_used_percent,
+            available_memory_gb,
             disk_free_gb,
             disk_total_gb,
             user_active: sample_user_active(),
@@ -534,6 +616,11 @@ Pages wired down:                         400.
 Pages occupied by compressor:             250.
 ";
         assert_eq!(parse_vm_stat(vm), Some(PressureLevel::Critical));
+        let available = vm_stat_available_gb(
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 100.\nPages inactive: 200.\nPages speculative: 10.\nPages purgeable: 5.\nPages occupied by compressor: 9000.\n",
+        )
+        .unwrap();
+        assert!((available - 315.0 * 16384.0 / 1_073_741_824.0).abs() < 0.0001);
         let ioreg = "\"HIDIdleTime\" = 5000000000";
         let idle = parse_hid_idle_nanos(ioreg).unwrap();
         assert!(user_is_active(idle, 60));

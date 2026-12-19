@@ -1,17 +1,18 @@
 # MiniRunner
 
-Menu-bar app for a 16 GB Mac mini that hosts a few GitHub Actions runners, keeps a shared LRU cache warm, and publishes one GitHub Actions variable so every job picks a runner before it starts.
+Menu-bar app for a Mac that hosts a few GitHub Actions runners, keeps a shared LRU cache warm, and publishes one GitHub Actions variable so every job picks a runner before it starts. The same binary installs Colima from the command line, with no window.
 
-The Rust core lives in `crates/minirunner-core` and has no Tauri or macOS-only dependencies. `src-tauri` is the tray, the WebView window, and the GitHub client. `src/` is the React dashboard. Closing the window unloads the WebView. Quit writes `free_slots: 0` to `MINIRUNNER_STATE` first, so new jobs leave the Mac immediately.
+The Rust core lives in `crates/minirunner-core`. `crates/minirunner-host` installs Colima, checks the machine, and runs the supervisor. `crates/minirunner` is the CLI and the Rune dashboard. Closing the window leaves the menu bar running. Quit writes `free_slots: 0` to `MINIRUNNER_STATE` first, so new jobs leave the Mac immediately.
 
-## Mac mini
+## Mac
 
-- Apple silicon, 16 GB RAM, macOS 12 or newer
-- Docker Desktop or OrbStack for Linux runners
+- Apple silicon Mac, macOS 12 or newer. Worker memory is capped from this machine's RAM.
+- Colima for Linux runners. Docker Desktop or OrbStack also work if they are already running. `minirunner install` or the setup window can install and start Colima.
+- Colima for Linux runners. Docker Desktop or OrbStack also work if they are already running. The setup wizard can install and start Colima.
 - A private GitHub repository or organization. MiniRunner rejects public repositories
 - A GitHub App (organization → Actions variables, self-hosted runners, and billing) or a fine-grained PAT with the same rights
 
-Linux containers use up to `container_memory_gb × max_concurrent`. The default is 6 GB × 2. That stays under 14 GB so macOS keeps a little RAM. `min_idle` is how many warm runners stay up. `max_idle` is the ceiling. `max_concurrent` is the hard cap. Node builds get `NODE_OPTIONS=--max-old-space-size`.
+Linux containers use up to `container_memory_gb × max_concurrent`. The default is 6 GB × 2. The host measures available RAM, which already excludes memory the OS and other apps hold, leaves 1 GB unused, and rejects a product above that. While MiniRunner is running it starts another worker only when that much memory is still available. `min_idle` is how many warm runners stay up. `max_idle` is the ceiling. `max_concurrent` is the hard cap. Node builds get `NODE_OPTIONS=--max-old-space-size`.
 
 ## Configure
 
@@ -25,7 +26,7 @@ auth_mode = "github_app" # "github_app" | "pat"
 
 [runners]
 os_mode = "linux" # "linux" | "macos" | "both"
-linux_runtime = "docker" # "docker" | "orbstack"
+linux_runtime = "colima" # "colima" | "docker" | "orbstack"
 max_concurrent = 2
 container_memory_gb = 6
 min_idle = 1
@@ -50,12 +51,13 @@ Copy the route job from the Router tab, or start from [`examples/ci-workflow.yml
 ## Build
 
 ```bash
-npm install
-npm run tauri dev
-npm run tauri build -- --target aarch64-apple-darwin --bundles dmg
+cargo build -p minirunner-app --release
+./target/release/minirunner status
+./target/release/minirunner install
+./target/release/minirunner
 ```
 
-`npm run dev` opens the dashboard in a browser with a live preview and no Rust process. `cargo test` runs the core only, including on Linux, and does not need GTK or WebKit. `cargo check -p minirunner` compiles the tray shell. On Linux that needs the Tauri system packages (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`).
+`cargo test -p minirunner-core` runs the core on Linux and on a Mac. `minirunner install` and `minirunner status` do not open a window. `minirunner` opens the Rune menu bar app.
 
 The setup wizard and the Overview tab register a LaunchAgent for you. The toggle writes `~/Library/LaunchAgents/com.minirunner.app.plist` with `KeepAlive`, `RunAtLoad`, and a 5 second `ThrottleInterval`, then runs `launchctl bootstrap`. Turning it off boots the job out and deletes the plist. `onboarding_completed` stays false until that wizard finishes. Older config files that omit the key still load.
 
@@ -72,18 +74,18 @@ launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.minirunner.app.plist
 
 # MiniRunner (한국어)
 
-16GB Mac mini에서 GitHub Actions self-hosted runner 몇 개를 메뉴 막대로 돌리는 앱입니다. 공유 캐시는 LRU로 유지하고, 잡이 시작되기 전에 GitHub Actions 변수 하나로 러너를 고릅니다.
+Mac에서 GitHub Actions self-hosted runner 몇 개를 메뉴 막대로 돌리는 앱입니다. 공유 캐시는 LRU로 유지하고, 잡이 시작되기 전에 GitHub Actions 변수 하나로 러너를 고릅니다. 같은 실행 파일이 창 없이 Colima를 설치합니다.
 
-Rust 핵심은 `crates/minirunner-core`에 있습니다. Tauri와 macOS 전용 의존성이 없어서 Linux에서도 `cargo test`가 통과합니다. `src-tauri`가 트레이, WebView, GitHub 클라이언트입니다. `src/`가 React 대시보드입니다. 창을 닫으면 WebView만 내려가고 트레이는 남습니다. 종료하면 프로세스가 죽기 전에 `MINIRUNNER_STATE`의 `free_slots`를 0으로 올려서 새 잡은 바로 다른 제공자로 갑니다.
+Rust 핵심은 `crates/minirunner-core`에 있습니다. `crates/minirunner-host`가 Colima 설치, 환경 확인, 감독 루프를 맡고, `crates/minirunner`가 CLI와 Rune 대시보드입니다. 창을 닫아도 메뉴 막대는 남습니다. 종료하면 프로세스가 죽기 전에 `MINIRUNNER_STATE`의 `free_slots`를 0으로 올려서 새 잡은 바로 다른 제공자로 갑니다.
 
-## Mac mini
+## Mac
 
-- Apple Silicon, RAM 16GB, macOS 12 이상
-- Linux 러너는 Docker Desktop 또는 OrbStack
+- Apple Silicon Mac, macOS 12 이상. 워커 메모리 한도는 이 머신의 RAM에서 계산합니다.
+- Linux 러너는 Colima. 이미 실행 중인 Docker Desktop이나 OrbStack도 됩니다. `minirunner install` 또는 설정 창에서 Colima를 설치하고 시작할 수 있습니다.
 - 비공개 GitHub 저장소 또는 조직. 공개 저장소는 거절합니다
 - GitHub App(조직 Actions 변수, self-hosted runner, 결제 조회) 또는 같은 권한의 fine-grained PAT
 
-Linux 컨테이너 메모리는 `container_memory_gb × max_concurrent`입니다. 기본값은 6GB × 2이고, 16GB 머신에서 OS 여유를 남기려고 14GB를 넘기면 설정이 거절됩니다. `min_idle`은 따뜻하게 유지할 러너 수, `max_idle`은 그 상한, `max_concurrent`는 전체 상한입니다. Node 빌드에는 `NODE_OPTIONS=--max-old-space-size`가 들어갑니다.
+Linux 컨테이너 메모리는 `container_memory_gb × max_concurrent`입니다. 기본값은 6GB × 2입니다. 호스트는 OS와 다른 앱이 이미 쓰는 양을 뺀 가용 RAM을 재고, 1GB를 남긴 값을 넘기면 설정을 거절합니다. 실행 중에도 그 메모리가 남아 있을 때만 워커를 더 띄웁니다. `min_idle`은 따뜻하게 유지할 러너 수, `max_idle`은 그 상한, `max_concurrent`는 전체 상한입니다. Node 빌드에는 `NODE_OPTIONS=--max-old-space-size`가 들어갑니다.
 
 ## 설정
 
@@ -100,12 +102,13 @@ Router 탭에서 route job YAML을 복사하거나 [`examples/ci-workflow.yml`](
 ## 빌드
 
 ```bash
-npm install
-npm run tauri dev
-npm run tauri build -- --target aarch64-apple-darwin --bundles dmg
+cargo build -p minirunner-app --release
+./target/release/minirunner status
+./target/release/minirunner install
+./target/release/minirunner
 ```
 
-`npm run dev`는 Rust 없이 브라우저에서 대시보드 미리보기를 엽니다. `cargo test`는 핵심 크레이트만 돌며 Linux에서 GTK/WebKit이 필요 없습니다. `cargo check -p minirunner`는 트레이 셸을 컴파일합니다. Linux에서는 Tauri 시스템 패키지(`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`)가 필요합니다.
+`cargo test -p minirunner-core`는 Linux와 Mac에서 핵심 크레이트를 검사합니다. `minirunner install`과 `minirunner status`는 창을 열지 않습니다. `minirunner`는 Rune 메뉴 막대 앱을 엽니다.
 
 초기 설정 마법사와 Overview의 자동 재시작 토글이 LaunchAgent를 등록합니다. `KeepAlive`, `RunAtLoad`, `ThrottleInterval` 5초가 들어 있는 `~/Library/LaunchAgents/com.minirunner.app.plist`를 쓰고 `launchctl bootstrap`까지 실행합니다. 끄면 bootout 후 plist를 지웁니다. `onboarding_completed`는 마법사를 끝내기 전에는 false입니다. 그 키가 없는 예전 설정 파일도 그대로 읽습니다.
 

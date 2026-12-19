@@ -10,7 +10,7 @@ body,
 
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Apple SD Gothic Neo", "PingFang SC", "Hiragino Sans", "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 

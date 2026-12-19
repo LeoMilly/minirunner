@@ -15,7 +15,7 @@ auth_mode = "github_app" # "github_app" | "pat"
 
 [runners]
 os_mode = "linux" # "linux" | "macos" | "both"
-linux_runtime = "docker" # "docker" | "orbstack"
+linux_runtime = "colima" # "colima" | "docker" | "orbstack"
 max_concurrent = 2
 container_memory_gb = 6
 min_idle = 1
@@ -43,7 +43,7 @@ heartbeat_interval_sec = 120
 offline_timeout_sec = 300
 
 [[providers]]
-name = "Mac mini"
+name = "This Mac"
 kind = "local"
 label = "minirunner-linux"
 
@@ -142,6 +142,7 @@ impl OsMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinuxRuntime {
+    Colima,
     Docker,
     Orbstack,
 }
@@ -149,8 +150,19 @@ pub enum LinuxRuntime {
 impl LinuxRuntime {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Colima => "colima",
             Self::Docker => "docker",
             Self::Orbstack => "orbstack",
+        }
+    }
+
+    /// Docker context MiniRunner should pass for this runtime.
+    /// `None` leaves the current `docker` context unchanged.
+    pub fn docker_context(self) -> Option<&'static str> {
+        match self {
+            Self::Colima => Some("colima"),
+            Self::Docker => None,
+            Self::Orbstack => Some("orbstack"),
         }
     }
 }
@@ -278,7 +290,7 @@ impl Default for RunnersConfig {
     fn default() -> Self {
         Self {
             os_mode: OsMode::Linux,
-            linux_runtime: LinuxRuntime::Docker,
+            linux_runtime: LinuxRuntime::Colima,
             max_concurrent: 2,
             container_memory_gb: 6,
             min_idle: 1,
@@ -346,7 +358,7 @@ impl Default for Config {
             onboarding_completed: false,
             providers: vec![
                 Provider {
-                    name: "Mac mini".into(),
+                    name: "This Mac".into(),
                     kind: ProviderKind::Local,
                     label: "minirunner-linux".into(),
                     monthly_cap_percent: None,
@@ -365,6 +377,42 @@ impl Default for Config {
                 },
             ],
         }
+    }
+}
+
+/// Leave 1 GB of available memory unused so macOS is not pushed into swap.
+pub const MEMORY_SAFETY_GB: f64 = 1.0;
+
+/// Worker memory comes from RAM that is still available, not from installed RAM.
+/// `held_by_workers_gb` is added back because those workers already reduced available memory.
+pub fn linux_memory_cap_gb(available_gb: f64, held_by_workers_gb: f64) -> u32 {
+    let usable = available_gb + held_by_workers_gb - MEMORY_SAFETY_GB;
+    if usable < 1.0 {
+        0
+    } else {
+        usable.floor() as u32
+    }
+}
+
+pub fn memory_budget_error(
+    config: &Config,
+    available_gb: f64,
+    held_by_workers_gb: f64,
+) -> Option<String> {
+    if !config.runners.os_mode.uses_linux() {
+        return None;
+    }
+    let product = config
+        .runners
+        .container_memory_gb
+        .saturating_mul(config.runners.max_concurrent);
+    let cap = linux_memory_cap_gb(available_gb, held_by_workers_gb);
+    if product > cap {
+        Some(format!(
+            "container_memory_gb * max_concurrent is {product} GB. Available memory leaves {cap} GB for workers after the OS and other apps."
+        ))
+    } else {
+        None
     }
 }
 
@@ -451,10 +499,10 @@ impl Config {
             let product = runners
                 .container_memory_gb
                 .saturating_mul(runners.max_concurrent);
-            if product > 14 {
-                errors.push(format!(
-                    "container_memory_gb * max_concurrent is {product} GB. Keep it at or below 14 GB so a 16 GB Mac mini retains headroom for macOS."
-                ));
+            if product == 0 {
+                errors.push(
+                    "container_memory_gb * max_concurrent must be at least 1 GB".into(),
+                );
             }
         }
 
@@ -964,7 +1012,12 @@ mod tests {
         config = Config::default();
         config.runners.max_concurrent = 3;
         config.runners.container_memory_gb = 6;
-        assert!(config.validate().unwrap_err().to_string().contains("16 GB"));
+        assert!(config.validate().is_ok());
+        assert!(memory_budget_error(&config, 5.0, 0.0)
+            .unwrap()
+            .contains("4 GB"));
+        assert!(memory_budget_error(&config, 5.0, 14.0).is_none());
+        assert!(memory_budget_error(&config, 20.0, 0.0).is_none());
 
         config = Config::default();
         config.runners.node_max_old_space_mb = 9_000;

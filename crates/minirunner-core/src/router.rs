@@ -1,6 +1,6 @@
 //! `MINIRUNNER_STATE` publisher and the 3-tier overflow selector.
 //!
-//! Tier 1 is the local Mac mini label (`free_slots` in the payload).
+//! Tier 1 is the local Mac label (`free_slots` in the payload).
 //! Tier 2 is the `github_free` provider while monthly usage stays under its cap.
 //! Tier 3 is the next `label` provider (Blacksmith, Depot, WarpBuild, …). No provider API key is required.
 

@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use minirunner_core::config::{parse_scope, AuthMode, Config};
 use minirunner_core::connect::{
-    assess_connection, assess_environment, runners_probe_url, visibility_url, ConnectionEvidence,
-    ConnectionReport, EnvironmentProbe, EnvironmentReport,
+    assess_connection, assess_environment, colima_vm_size, runners_probe_url, visibility_url,
+    ConnectionEvidence, ConnectionReport, EnvironmentProbe, EnvironmentReport,
 };
+use minirunner_core::runner::resolve_tool;
 use minirunner_core::engine::Snapshot;
 use minirunner_core::github::{
     exchange_installation_token, mint_app_jwt, variables_collection_url, HttpRequest,
@@ -31,7 +32,7 @@ use minirunner_core::manifest::{
     prepare_manifest, route_request, select_installation, setup_page_html, states_match,
     CreatedApp, LocalRoute, MANIFEST_TIMEOUT_SECS,
 };
-use minirunner_core::monitor::{disk_usage_gb, total_memory_gb};
+use minirunner_core::monitor::{disk_usage_gb, memory_reading};
 use minirunner_core::secrets::{ACCOUNT_APP_KEY, ACCOUNT_PAT};
 use minirunner_core::timeutil::now_unix;
 use serde::Serialize;
@@ -206,14 +207,18 @@ pub async fn check_environment(app: AppHandle) -> Result<EnvironmentReport, Stri
 fn collect_environment(root: PathBuf) -> EnvironmentReport {
     let (os_name, os_version) = host_os();
     let (disk_free_gb, disk_total_gb) = disk_usage_gb(&root).unwrap_or((0.0, 0.0));
-    let docker_version = command_line("docker", &["--version"]);
-    let docker_installed = docker_version.is_some() || command_succeeds("docker", &["--version"]);
-    let docker_running = command_succeeds("docker", &["info"]);
+    let docker = resolve_tool("docker");
+    let colima = resolve_tool("colima");
+    let docker_version = command_line(&docker, &["--version"]);
+    let docker_installed = docker_version.is_some() || command_succeeds(&docker, &["--version"]);
+    let docker_running = command_succeeds(&docker, &["info"]);
     let orbstack_installed = std::path::Path::new("/Applications/OrbStack.app").exists()
         || command_succeeds("orb", &["version"]);
-    let context = command_line("docker", &["context", "show"]);
+    let context = command_line(&docker, &["context", "show"]);
     let orbstack_running =
         command_succeeds("orbctl", &["status"]) || context.as_deref() == Some("orbstack");
+    let colima_installed = command_succeeds(&colima, &["version"]);
+    let colima_running = command_succeeds(&colima, &["status"]);
     let docker_detail = if docker_running {
         match docker_version {
             Some(version) => format!("{version} is running"),
@@ -231,10 +236,18 @@ fn collect_environment(root: PathBuf) -> EnvironmentReport {
     } else {
         String::new()
     };
+    let colima_detail = if colima_running {
+        "Colima is running".into()
+    } else if colima_installed {
+        "Colima is installed but not running".into()
+    } else {
+        String::new()
+    };
     assess_environment(&EnvironmentProbe {
         os_name,
         os_version,
-        ram_gb: total_memory_gb(),
+        ram_gb: memory_reading().total_gb,
+        available_ram_gb: memory_reading().available_gb,
         disk_free_gb,
         disk_total_gb,
         docker_installed,
@@ -243,7 +256,128 @@ fn collect_environment(root: PathBuf) -> EnvironmentReport {
         orbstack_installed,
         orbstack_running,
         orbstack_detail,
+        colima_installed,
+        colima_running,
+        colima_detail,
     })
+}
+
+#[derive(Serialize)]
+pub struct ColimaSetupResult {
+    pub ok: bool,
+    pub detail: String,
+    pub log: String,
+    pub environment: EnvironmentReport,
+}
+
+#[tauri::command]
+pub async fn install_colima(app: AppHandle) -> Result<ColimaSetupResult, String> {
+    let root = with_fleet(&app, |engine| engine.config().cache_root())?;
+    tokio::task::spawn_blocking(move || install_colima_blocking(root))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+fn install_colima_blocking(root: PathBuf) -> Result<ColimaSetupResult, String> {
+    if !cfg!(target_os = "macos") {
+        return Err("Colima setup runs on macOS.".into());
+    }
+    let mut log = String::new();
+    let brew = resolve_tool("brew");
+    if !command_succeeds(&brew, &["--version"]) {
+        return Err("Homebrew is not installed. Install Homebrew, then install Colima again.".into());
+    }
+    let colima = resolve_tool("colima");
+    let docker = resolve_tool("docker");
+    let needs_packages =
+        !command_succeeds(&colima, &["version"]) || !command_succeeds(&docker, &["--version"]);
+    if needs_packages {
+        let output = run_logged(
+            &brew,
+            &["install", "colima", "docker", "docker-compose"],
+            &mut log,
+        )?;
+        if !output {
+            return Ok(ColimaSetupResult {
+                ok: false,
+                detail: "Homebrew could not install Colima.".into(),
+                log,
+                environment: collect_environment(root),
+            });
+        }
+    }
+    let colima = resolve_tool("colima");
+    if !command_succeeds(&colima, &["status"]) {
+        let reading = memory_reading();
+        let (cpus, memory) = colima_vm_size(reading.total_gb, reading.available_gb);
+        let cpu = cpus.to_string();
+        let mem = memory.to_string();
+        let started = run_logged(
+            &colima,
+            &[
+                "start",
+                "--vm-type",
+                "vz",
+                "--vz-rosetta",
+                "--cpu",
+                &cpu,
+                "--memory",
+                &mem,
+            ],
+            &mut log,
+        )?;
+        if !started {
+            return Ok(ColimaSetupResult {
+                ok: false,
+                detail: "Colima did not start.".into(),
+                log,
+                environment: collect_environment(root),
+            });
+        }
+    }
+    let docker = resolve_tool("docker");
+    let _ = run_logged(&docker, &["context", "use", "colima"], &mut log);
+    let environment = collect_environment(root);
+    let ok = environment
+        .cards
+        .iter()
+        .any(|card| card.id == "colima" && card.health == "ok");
+    Ok(ColimaSetupResult {
+        ok,
+        detail: if ok {
+            "Colima is running.".into()
+        } else {
+            "Colima is installed, but the environment check did not see it running.".into()
+        },
+        log,
+        environment,
+    })
+}
+
+fn run_logged(program: &str, args: &[&str], log: &mut String) -> Result<bool, String> {
+    log.push_str(&format!("$ {program} {}\n", args.join(" ")));
+    let output = Command::new(program)
+        .args(args)
+        .env("PATH", tool_path())
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .output()
+        .map_err(|err| format!("{program}: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.trim().is_empty() {
+        log.push_str(stdout.trim());
+        log.push('\n');
+    }
+    if !stderr.trim().is_empty() {
+        log.push_str(stderr.trim());
+        log.push('\n');
+    }
+    Ok(output.status.success())
+}
+
+fn tool_path() -> String {
+    let current = std::env::var("PATH").unwrap_or_default();
+    format!("/opt/homebrew/bin:/usr/local/bin:{current}")
 }
 
 fn host_os() -> (String, String) {

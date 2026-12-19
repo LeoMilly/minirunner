@@ -1,5 +1,6 @@
 import type {
   AppConfig,
+  ColimaSetupResult,
   ConnectionReport,
   EnvironmentReport,
   InstallationDetection,
@@ -22,6 +23,7 @@ import {
   previewConnectionTest,
   previewDetectInstallation,
   previewEnvironment,
+  previewInstallColima,
   previewLaunchAgentStatus,
   previewManifest,
   previewSetLaunchAgent,
@@ -108,6 +110,11 @@ export async function checkEnvironment(options?: { recheck?: boolean }): Promise
   return invoke<EnvironmentReport>("check_environment");
 }
 
+export async function installColima(): Promise<ColimaSetupResult> {
+  if (!isTauri()) return previewInstallColima();
+  return invoke<ColimaSetupResult>("install_colima");
+}
+
 export async function startGithubManifest(
   scope: Scope,
   target: string,
@@ -133,6 +140,11 @@ export async function detectInstallation(): Promise<InstallationDetection> {
 export async function testGithubConnection(): Promise<ConnectionReport> {
   if (!isTauri()) return previewConnectionTest();
   return invoke<ConnectionReport>("test_github_connection");
+}
+
+export async function setUiLocale(locale: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke<void>("set_ui_locale", { locale });
 }
 
 export async function listenSnapshot(onSnapshot: (snapshot: Snapshot) => void): Promise<() => void> {

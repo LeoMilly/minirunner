@@ -1,6 +1,7 @@
 import type {
   AppConfig,
   ConnectionReport,
+  ColimaSetupResult,
   EnvironmentReport,
   InstallationDetection,
   LaunchAgentStatus,
@@ -27,7 +28,7 @@ function config(): AppConfig {
     },
     runners: {
       os_mode: "linux",
-      linux_runtime: "docker",
+      linux_runtime: "colima",
       max_concurrent: 2,
       container_memory_gb: 6,
       min_idle: 1,
@@ -56,7 +57,7 @@ function config(): AppConfig {
       offline_timeout_sec: 300,
     },
     providers: [
-      { name: "Mac mini", kind: "local", label: "minirunner-linux", monthly_cap_percent: null },
+      { name: "This Mac", kind: "local", label: "minirunner-linux", monthly_cap_percent: null },
       { name: "GitHub Free", kind: "github_free", label: "ubuntu-latest", monthly_cap_percent: 80 },
       {
         name: "Blacksmith",
@@ -269,8 +270,8 @@ function validate(configValue: AppConfig): string | null {
   if (runners.min_idle > runners.max_idle || runners.max_idle > runners.max_concurrent) {
     return "Keep min idle ≤ max idle ≤ max concurrent.";
   }
-  if (runners.container_memory_gb * runners.max_concurrent > 14 && runners.os_mode !== "macos") {
-    return "container memory × concurrency must stay at or below 14 GB on a 16 GB Mac mini.";
+  if (runners.container_memory_gb * runners.max_concurrent > 8 && runners.os_mode !== "macos") {
+    return "container memory × concurrency must stay inside available RAM, after the OS and other apps.";
   }
   if (configValue.cache.disk_hard_floor_gb >= configValue.cache.disk_free_watermark_gb) {
     return "The disk hard floor must be lower than the free-space watermark.";
@@ -408,6 +409,7 @@ let launchAgent: LaunchAgentStatus = {
 };
 
 let dockerStarted = false;
+let colimaStarted = false;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -434,7 +436,7 @@ export function previewSetLaunchAgent(enabled: boolean): LaunchAgentStatus {
 
 export async function previewEnvironment(recheck = false): Promise<EnvironmentReport> {
   if (recheck) dockerStarted = true;
-  const dockerRunning = dockerStarted;
+  const runtimeReady = dockerStarted || colimaStarted;
   const cards: EnvironmentReport["cards"] = [
     { id: "os", title: "Operating system", health: "ok", detail: "macos 15.2" },
     { id: "ram", title: "Memory", health: "ok", detail: "16.0 GB" },
@@ -445,23 +447,29 @@ export async function previewEnvironment(recheck = false): Promise<EnvironmentRe
       detail: `${state.disk_free_gb.toFixed(1)} GB free of ${state.disk_total_gb.toFixed(0)} GB`,
     },
     {
+      id: "colima",
+      title: "Colima",
+      health: colimaStarted ? "ok" : "warn",
+      detail: colimaStarted ? "Colima is running" : "Colima is not installed",
+    },
+    {
       id: "docker",
       title: "Docker",
-      health: dockerRunning ? "ok" : "warn",
-      detail: dockerRunning ? "Docker 27.3 is running" : "Docker is installed but not running",
+      health: runtimeReady ? "ok" : "warn",
+      detail: runtimeReady ? "Docker 27.3 is running" : "Docker is installed but not running",
     },
     {
       id: "orbstack",
       title: "OrbStack",
-      health: dockerRunning ? "ok" : "warn",
-      detail: dockerRunning
+      health: runtimeReady ? "ok" : "warn",
+      detail: runtimeReady
         ? "OrbStack is not installed. Another container runtime is already running."
         : "OrbStack is not installed",
     },
   ];
-  const tips = dockerRunning
+  const tips = runtimeReady
     ? []
-    : ["Start Docker Desktop or OrbStack, then check again. The daemon is installed but not running."];
+    : ["Install Colima, start it, then check again. Linux workers need Colima, Docker Desktop, or OrbStack."];
   return {
     os_name: "macos",
     os_version: "15.2",
@@ -470,6 +478,18 @@ export async function previewEnvironment(recheck = false): Promise<EnvironmentRe
     disk_total_gb: state.disk_total_gb,
     cards,
     tips,
+  };
+}
+
+export async function previewInstallColima(): Promise<ColimaSetupResult> {
+  colimaStarted = true;
+  dockerStarted = true;
+  const environment = await previewEnvironment();
+  return {
+    ok: true,
+    detail: "Colima is running.",
+    log: "$ brew install colima docker docker-compose\n$ colima start --vm-type vz --vz-rosetta --cpu 8 --memory 12\n",
+    environment,
   };
 }
 

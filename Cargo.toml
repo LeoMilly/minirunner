@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/minirunner-core", "src-tauri"]
+members = ["crates/minirunner-core", "crates/minirunner-host", "crates/minirunner", "src-tauri"]
 default-members = ["crates/minirunner-core"]
 
 [workspace.package]

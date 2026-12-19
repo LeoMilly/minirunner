@@ -25,8 +25,10 @@
     "allow-launch-agent-status",
     "allow-set-launch-agent",
     "allow-check-environment",
+    "allow-install-colima",
     "allow-start-github-manifest-flow",
     "allow-detect-github-installation",
-    "allow-test-github-connection"
+    "allow-test-github-connection",
+    "allow-set-ui-locale"
   ]
 }

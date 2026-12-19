@@ -1,7 +1,7 @@
 export type Scope = "repo" | "org";
 export type AuthMode = "github_app" | "pat";
 export type OsMode = "linux" | "macos" | "both";
-export type LinuxRuntime = "docker" | "orbstack";
+export type LinuxRuntime = "colima" | "docker" | "orbstack";
 export type MemPressurePause = "warn" | "critical";
 export type ProviderKind = "local" | "github_free" | "label";
 export type TabId = "overview" | "workers" | "cache" | "router";
@@ -184,6 +184,13 @@ export interface EnvironmentReport {
   disk_total_gb: number;
   cards: StatusCard[];
   tips: string[];
+}
+
+export interface ColimaSetupResult {
+  ok: boolean;
+  detail: string;
+  log: string;
+  environment: EnvironmentReport;
 }
 
 export interface Snapshot {

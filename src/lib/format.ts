@@ -21,9 +21,10 @@ export function formatDuration(seconds: number): string {
   return `${remain}s`;
 }
 
-export function formatClock(unix: number): string {
+export function formatClock(unix: number, locale?: string): string {
   if (!unix) return "—";
-  return new Date(unix * 1000).toLocaleTimeString([], {
+  const tag = locale === "zh" ? "zh-Hans" : locale;
+  return new Date(unix * 1000).toLocaleTimeString(tag ? [tag] : undefined, {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",

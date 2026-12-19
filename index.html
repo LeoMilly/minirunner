@@ -7,6 +7,20 @@
     <title>MiniRunner</title>
     <script>
       try {
+        const storedLocale = localStorage.getItem("minirunner-locale");
+        const nav = (navigator.language || "en").toLowerCase();
+        const locale = ["en", "ko", "zh", "ja", "es"].includes(storedLocale)
+          ? storedLocale
+          : nav.startsWith("ko")
+            ? "ko"
+            : nav.startsWith("zh")
+              ? "zh"
+              : nav.startsWith("ja")
+                ? "ja"
+                : nav.startsWith("es")
+                  ? "es"
+                  : "en";
+        document.documentElement.lang = locale === "zh" ? "zh-Hans" : locale;
         const stored = localStorage.getItem("minirunner-theme");
         const dark =
           stored === "dark" ||

@@ -1,4 +1,49 @@
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
+
+export function Logo({ className = "h-10 w-10", title = "MiniRunner" }: { className?: string; title?: string }) {
+  const id = useId().replace(/:/g, "");
+  const blue = `${id}-blue`;
+  const shell = `${id}-shell`;
+  const visor = `${id}-visor`;
+  return (
+    <svg viewBox="0 0 512 512" className={`${className} shrink-0`} role="img" aria-label={title}>
+      <defs>
+        <linearGradient id={blue} x1=".3" y1="0" x2=".58" y2="1">
+          <stop stopColor="#31B7FF" />
+          <stop offset=".47" stopColor="#0A84FF" />
+          <stop offset="1" stopColor="#0342CA" />
+        </linearGradient>
+        <linearGradient id={shell} x1="0" y1="0" x2="0" y2="1">
+          <stop stopColor="#FFFFFF" />
+          <stop offset=".65" stopColor="#F7FCFF" />
+          <stop offset="1" stopColor="#C5EBFF" />
+        </linearGradient>
+        <linearGradient id={visor} x1=".4" y1="0" x2=".62" y2="1">
+          <stop stopColor="#042767" />
+          <stop offset="1" stopColor="#0859CD" />
+        </linearGradient>
+      </defs>
+      <path fill={`url(#${blue})`} d="M157 0H355C412 0 438 5 463 23C495 46 512 75 512 157V355C512 412 507 438 489 463C466 495 437 512 355 512H157C100 512 74 507 49 489C17 466 0 437 0 355V157C0 100 5 74 23 49C46 17 75 0 157 0Z" />
+      <g fill="#A8F4FF">
+        <path d="M83 166C130 166 107 250 158 250H208M63 250H160M83 334C130 334 107 250 158 250" fill="none" stroke="#A8F4FF" strokeWidth="24" />
+        <circle cx="83" cy="166" r="26" />
+        <circle cx="62" cy="250" r="26" />
+        <circle cx="83" cy="334" r="26" />
+      </g>
+      <g transform="matrix(1 0 -.135 1 34 5)">
+        <path d="M289 155L268 97" fill="none" stroke="#fff" strokeWidth="24" />
+        <circle cx="265" cy="91" r="30" fill="#fff" />
+        <rect x="182" y="147" width="274" height="196" rx="76" fill={`url(#${shell})`} />
+        <rect x="219" y="184" width="207" height="122" rx="55" fill={`url(#${visor})`} />
+        <g fill="#ADF9FF">
+          <rect x="268" y="212" width="36" height="66" rx="18" />
+          <rect x="348" y="212" width="36" height="66" rx="18" />
+        </g>
+        <path fill={`url(#${shell})`} fillRule="evenodd" d="M221 362H374a39 39 0 0 1 0 78H221a39 39 0 0 1 0-78ZM221 384a17 17 0 1 0 0 34a17 17 0 1 0 0-34ZM374 384a17 17 0 1 0 0 34a17 17 0 1 0 0-34Z" />
+      </g>
+    </svg>
+  );
+}
 
 export function Card({
   title,

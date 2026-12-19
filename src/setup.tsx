@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
-import { Button, Card, Field, Segmented, inputClass } from "./components";
+import { Button, Card, Field, Logo, Segmented, inputClass } from "./components";
+import { LanguageSelect, useI18n } from "./i18n";
+import { localizeText } from "./i18n/phrases";
 import {
   checkEnvironment,
   detectInstallation,
+  installColima,
   launchAgentStatus,
   saveConfig,
   setLaunchAgent,
@@ -21,10 +24,10 @@ import type {
   Snapshot,
 } from "./types";
 
-function errorText(error: unknown): string {
+function errorText(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message) return error.message;
   if (typeof error === "string" && error) return error;
-  return "MiniRunner command failed";
+  return fallback;
 }
 
 function healthClass(health: string): string {
@@ -34,9 +37,11 @@ function healthClass(health: string): string {
 }
 
 export function LaunchAgentCard() {
+  const { t, locale } = useI18n();
   const [status, setStatus] = useState<LaunchAgentStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const failed = t("commandFailed");
 
   useEffect(() => {
     let stop = false;
@@ -45,27 +50,27 @@ export function LaunchAgentCard() {
         if (!stop) setStatus(next);
       })
       .catch((reason: unknown) => {
-        if (!stop) setError(errorText(reason));
+        if (!stop) setError(errorText(reason, failed));
       });
     return () => {
       stop = true;
     };
-  }, []);
+  }, [failed]);
 
   const loaded = Boolean(status?.loaded);
   const pill = !status
-    ? "Checking"
+    ? t("checking")
     : !status.supported
-      ? "macOS only"
+      ? t("macosOnly")
       : loaded
-        ? "KeepAlive on"
+        ? t("keepAliveOn")
         : status.plist_present
-          ? "Installed, not loaded"
-          : "Off";
+          ? t("installedNotLoaded")
+          : t("off");
 
   return (
     <Card
-      title="Auto-restart"
+      title={t("autoRestart")}
       testId="launch-agent-card"
       action={
         <span
@@ -79,12 +84,12 @@ export function LaunchAgentCard() {
       }
     >
       <p className="text-sm text-zinc-600 dark:text-zinc-300">
-        Keep MiniRunner running after login and if it quits. This writes{" "}
-        <code className="text-xs">~/Library/LaunchAgents/com.minirunner.app.plist</code> with{" "}
-        <code className="text-xs">KeepAlive</code> and registers it with launchctl. No Terminal needed.
+        {t("autoRestartBefore")}{" "}
+        <code className="text-xs">~/Library/LaunchAgents/com.minirunner.app.plist</code> {t("autoRestartMiddle")}{" "}
+        <code className="text-xs">KeepAlive</code> {t("autoRestartAfter")}
       </p>
-      {status?.detail && <p className="mt-2 text-xs text-zinc-500">{status.detail}</p>}
-      {error && <p className="mt-2 text-sm text-red-600">{error}</p>}
+      {status?.detail && <p className="mt-2 text-xs text-zinc-500">{localizeText(locale, status.detail)}</p>}
+      {error && <p className="mt-2 text-sm text-red-600">{localizeText(locale, error)}</p>}
       <div className="mt-3">
         <Button
           testId="launch-agent-toggle"
@@ -95,11 +100,11 @@ export function LaunchAgentCard() {
             setError(null);
             void setLaunchAgent(!loaded)
               .then(setStatus)
-              .catch((reason: unknown) => setError(errorText(reason)))
+              .catch((reason: unknown) => setError(errorText(reason, failed)))
               .finally(() => setBusy(false));
           }}
         >
-          {loaded ? "Turn off auto-restart" : "Turn on auto-restart"}
+          {loaded ? t("turnOffRestart") : t("turnOnRestart")}
         </Button>
       </div>
     </Card>
@@ -119,14 +124,16 @@ export function GithubConnect({
   onGithub: (github: AppConfig["github"]) => void;
   persist: (github: AppConfig["github"]) => Promise<Snapshot>;
 }) {
+  const { t, locale } = useI18n();
   const [pat, setPat] = useState("");
   const [appKey, setAppKey] = useState("");
   const [showPat, setShowPat] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [progress, setProgress] = useState("Ready to connect.");
+  const [progress, setProgress] = useState("");
   const [flow, setFlow] = useState<ManifestFlowResult | null>(null);
   const [report, setReport] = useState<ConnectionReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const failed = t("commandFailed");
 
   function patch(partial: Partial<AppConfig["github"]>) {
     onGithub({ ...github, ...partial });
@@ -144,8 +151,8 @@ export function GithubConnect({
       onSnapshot(result.snapshot);
       onGithub(result.snapshot.config.github);
     } catch (reason) {
-      setError(errorText(reason));
-      setProgress(errorText(reason));
+      setError(errorText(reason, failed));
+      setProgress(errorText(reason, failed));
     } finally {
       setBusy(false);
     }
@@ -164,7 +171,7 @@ export function GithubConnect({
       onSnapshot(found.snapshot);
       onGithub(found.snapshot.config.github);
     } catch (reason) {
-      setError(errorText(reason));
+      setError(errorText(reason, failed));
     } finally {
       setBusy(false);
     }
@@ -183,7 +190,7 @@ export function GithubConnect({
       setAppKey("");
       setReport(await testGithubConnection());
     } catch (reason) {
-      setError(errorText(reason));
+      setError(errorText(reason, failed));
     } finally {
       setBusy(false);
     }
@@ -192,25 +199,22 @@ export function GithubConnect({
   return (
     <div className="space-y-3">
       <p className="text-xs text-zinc-500">
-        The one-click flow creates a private GitHub App on this Mac. The private key goes to the Keychain. App id and installation id stay in config.toml.
-        {" "}
-        {snapshot.credentials.app_key_configured ? "App key stored." : "App key missing."}
-        {" "}
-        {snapshot.credentials.pat_configured ? "PAT stored." : "PAT missing."}
+        {t("connectIntro")} {snapshot.credentials.app_key_configured ? t("appKeyStored") : t("appKeyMissing")}{" "}
+        {snapshot.credentials.pat_configured ? t("patStored") : t("patMissing")}
       </p>
       <div className="grid gap-3 md:grid-cols-2">
-        <Field label="Scope">
+        <Field label={t("scope")}>
           <Segmented
             testId="github-scope"
             value={github.scope}
             onChange={(scope) => patch({ scope })}
             options={[
-              { id: "org", label: "Organization" },
-              { id: "repo", label: "Repository" },
+              { id: "org", label: t("organization") },
+              { id: "repo", label: t("repository") },
             ]}
           />
         </Field>
-        <Field label={github.scope === "org" ? "Organization" : "owner/repo"}>
+        <Field label={github.scope === "org" ? t("organization") : t("ownerRepo")}>
           <input
             data-testid="github-target"
             className={inputClass}
@@ -222,105 +226,105 @@ export function GithubConnect({
       </div>
       <div className="flex flex-wrap gap-2">
         <Button tone="primary" testId="manifest-start" disabled={busy} onClick={() => void connect()}>
-          GitHub 원클릭 연결 (App Manifest)
+          {t("connectOneClick")}
         </Button>
         <Button testId="connection-test" disabled={busy} onClick={() => void testConnection()}>
-          연결 테스트
+          {t("testConnection")}
         </Button>
         <Button testId="detect-installation" disabled={busy} onClick={() => void detect()}>
-          Detect installation
+          {t("detectInstallation")}
         </Button>
       </div>
       <p data-testid="manifest-status" className="text-sm text-zinc-600 dark:text-zinc-300">
-        {progress}
+        {progress ? localizeText(locale, progress) : t("readyToConnect")}
       </p>
       {flow && (
         <p className="text-sm">
           <a data-testid="install-app" className="text-[#0A84FF] underline" href={flow.install_url} target="_blank" rel="noreferrer">
-            Install {flow.slug} on the private target
+            {t("installOnTarget", { slug: flow.slug })}
           </a>
         </p>
       )}
       {(github.app_id || github.installation_id) && (
         <p data-testid="github-ids" className="text-xs text-zinc-500">
-          App ID {github.app_id || "—"} · Installation ID {github.installation_id || "—"}
+          {t("idsLine", { app: github.app_id || "—", install: github.installation_id || "—" })}
         </p>
       )}
       {report && (
         <div data-testid="connection-result" className="space-y-2 rounded-xl bg-zinc-50 p-3 dark:bg-zinc-950">
           <p className={`text-sm font-medium ${report.rejected_public || !report.auth_ok ? "text-red-600" : "text-emerald-700 dark:text-emerald-300"}`}>
-            {report.summary}
+            {localizeText(locale, report.summary)}
           </p>
           <ul className="space-y-1 text-sm">
             {report.checks.map((check) => (
               <li key={check.name} className="flex flex-wrap justify-between gap-2">
                 <span>
-                  <span className={check.ok ? "text-emerald-600" : "text-red-500"}>{check.ok ? "OK" : "Failed"}</span>
+                  <span className={check.ok ? "text-emerald-600" : "text-red-500"}>{check.ok ? t("checkOk") : t("checkFailed")}</span>
                   {" "}
-                  {check.name}
+                  {localizeText(locale, check.name)}
                 </span>
-                <span className="text-xs text-zinc-500">{check.detail}</span>
+                <span className="text-xs text-zinc-500">{localizeText(locale, check.detail)}</span>
               </li>
             ))}
           </ul>
         </div>
       )}
-      {error && <p className="text-sm text-red-600">{error}</p>}
+      {error && <p className="text-sm text-red-600">{localizeText(locale, error)}</p>}
       <button
         type="button"
         data-testid="pat-toggle"
         className="text-sm font-medium text-[#0A84FF]"
         onClick={() => setShowPat((open) => !open)}
       >
-        Fine-grained PAT 직접 입력
+        {t("enterPat")}
       </button>
       {showPat && (
         <div data-testid="pat-panel" className="space-y-3 rounded-xl border border-black/10 p-3 dark:border-white/10">
           <p className="text-xs text-zinc-500">
-            Create a fine-grained token for the private repository or organization only.{" "}
+            {t("patHelp")}{" "}
             <a className="text-[#0A84FF] underline" href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noreferrer">
-              Open GitHub token settings
+              {t("openTokenSettings")}
             </a>
           </p>
           <ul className="list-disc space-y-1 pl-5 text-xs text-zinc-600 dark:text-zinc-300">
-            <li>Administration — Read and write, so MiniRunner can register JIT runners.</li>
-            <li>Actions variables — Read and write, so MiniRunner can publish MINIRUNNER_STATE.</li>
-            <li>Metadata — Read. GitHub includes this on every fine-grained token.</li>
+            <li>{t("patAdmin")}</li>
+            <li>{t("patActions")}</li>
+            <li>{t("patMetadata")}</li>
           </ul>
-          <Field label="Auth mode">
+          <Field label={t("authMode")}>
             <Segmented
               value={github.auth_mode}
               onChange={(auth_mode) => patch({ auth_mode })}
               options={[
-                { id: "github_app", label: "GitHub App" },
-                { id: "pat", label: "PAT" },
+                { id: "github_app", label: t("githubApp") },
+                { id: "pat", label: t("pat") },
               ]}
             />
           </Field>
           <div className="grid gap-3 md:grid-cols-2">
-            <Field label="App ID">
+            <Field label={t("appId")}>
               <input className={inputClass} value={github.app_id} onChange={(event) => patch({ app_id: event.target.value })} />
             </Field>
-            <Field label="Installation ID">
+            <Field label={t("installationId")}>
               <input className={inputClass} value={github.installation_id} onChange={(event) => patch({ installation_id: event.target.value })} />
             </Field>
           </div>
-          <Field label="Personal access token">
+          <Field label={t("personalAccessToken")}>
             <input
               data-testid="pat-input"
               className={inputClass}
               type="password"
               autoComplete="off"
               value={pat}
-              placeholder={snapshot.credentials.pat_configured ? "Stored in Keychain" : "github_pat_…"}
+              placeholder={snapshot.credentials.pat_configured ? t("storedInKeychain") : "github_pat_…"}
               onChange={(event) => setPat(event.target.value)}
             />
           </Field>
-          <Field label="GitHub App private key">
+          <Field label={t("appPrivateKey")}>
             <textarea
               className={`${inputClass} min-h-24 font-mono text-xs`}
               value={appKey}
-              placeholder={snapshot.credentials.app_key_configured ? "Stored in Keychain" : "-----BEGIN PRIVATE KEY-----"}
+              placeholder={snapshot.credentials.app_key_configured ? t("storedInKeychain") : "-----BEGIN PRIVATE KEY-----"}
               onChange={(event) => setAppKey(event.target.value)}
             />
           </Field>
@@ -330,7 +334,7 @@ export function GithubConnect({
             disabled={busy}
             onClick={() => void testConnection()}
           >
-            Save credentials and test
+            {t("saveCredentials")}
           </Button>
         </div>
       )}
@@ -338,12 +342,7 @@ export function GithubConnect({
   );
 }
 
-const STEPS = [
-  "Environment",
-  "GitHub",
-  "Workers",
-  "Workflow",
-];
+const STEP_KEYS = ["stepEnvironment", "stepGithub", "stepWorkers", "stepWorkflow"] as const;
 
 export function OnboardingWizard({
   snapshot,
@@ -356,6 +355,7 @@ export function OnboardingWizard({
   canClose: boolean;
   onClose: () => void;
 }) {
+  const { t, locale } = useI18n();
   const [step, setStep] = useState(1);
   const [draft, setDraft] = useState<AppConfig>(snapshot.config);
   const [environment, setEnvironment] = useState<EnvironmentReport | null>(null);
@@ -364,6 +364,10 @@ export function OnboardingWizard({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preset, setPreset] = useState("mac-mini");
+  const [colimaBusy, setColimaBusy] = useState(false);
+  const [colimaLog, setColimaLog] = useState<string | null>(null);
+  const [colimaError, setColimaError] = useState<string | null>(null);
+  const colimaReady = Boolean(environment?.cards.some((card) => card.id === "colima" && card.health === "ok"));
 
   useEffect(() => {
     let stop = false;
@@ -372,7 +376,7 @@ export function OnboardingWizard({
         if (!stop) setEnvironment(report);
       })
       .catch((reason: unknown) => {
-        if (!stop) setEnvError(errorText(reason));
+        if (!stop) setEnvError(errorText(reason, "MiniRunner command failed"));
       });
     return () => {
       stop = true;
@@ -388,7 +392,7 @@ export function OnboardingWizard({
           runners: {
             ...current.runners,
             os_mode: "linux",
-            linux_runtime: "docker",
+            linux_runtime: "colima",
             max_concurrent: 1,
             container_memory_gb: 4,
             min_idle: 1,
@@ -403,7 +407,7 @@ export function OnboardingWizard({
         runners: {
           ...current.runners,
           os_mode: "linux",
-          linux_runtime: id === "orbstack" ? "orbstack" : "docker",
+          linux_runtime: id === "orbstack" ? "orbstack" : id === "docker" ? "docker" : "colima",
           max_concurrent: 2,
           container_memory_gb: 6,
           min_idle: 1,
@@ -425,58 +429,97 @@ export function OnboardingWizard({
 
   return (
     <div data-testid="onboarding" className="flex h-full flex-col bg-[#ececee] text-zinc-900 dark:bg-[#0e0e10] dark:text-zinc-100">
-      <header className="flex items-center justify-between gap-3 border-b border-black/10 px-4 py-3 dark:border-white/10">
-        <div>
-          <p className="text-xs font-medium uppercase tracking-wide text-zinc-500">MiniRunner</p>
-          <h1 className="text-lg font-semibold">Welcome. Let’s point private jobs at this Mac.</h1>
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-black/10 px-4 py-3 dark:border-white/10">
+        <div className="flex items-center gap-3">
+          <Logo className="h-11 w-11" title={t("brand")} />
+          <div>
+            <p className="text-xs font-medium uppercase tracking-wide text-zinc-500">MiniRunner</p>
+            <h1 className="text-lg font-semibold">{t("welcome")}</h1>
+          </div>
         </div>
-        {canClose && (
-          <Button testId="close-wizard" onClick={onClose}>
-            Close
-          </Button>
-        )}
+        <div className="flex items-center gap-2">
+          <LanguageSelect />
+          {canClose && (
+            <Button testId="close-wizard" onClick={onClose}>
+              {t("close")}
+            </Button>
+          )}
+        </div>
       </header>
       <div className="flex-1 overflow-auto px-4 py-5 pb-8 md:px-8">
         <ol className="mb-5 flex flex-wrap gap-2">
-          {STEPS.map((label, index) => {
+          {STEP_KEYS.map((key, index) => {
             const number = index + 1;
             const active = number === step;
             return (
               <li
-                key={label}
+                key={key}
                 className={`rounded-full px-3 py-1 text-xs font-medium ${
                   active ? "bg-[#0A84FF] text-white" : "bg-white text-zinc-500 dark:bg-zinc-900"
                 }`}
               >
-                {number}. {label}
+                {number}. {t(key)}
               </li>
             );
           })}
         </ol>
         <p data-testid="onboarding-step" data-step={step} className="mb-4 text-sm text-zinc-500">
-          Step {step} of 4
+          {t("stepOf", { step })}
         </p>
         {step === 1 && (
           <div className="space-y-4">
-            <Card title="Environment check">
-              <p className="mb-3 text-sm text-zinc-600 dark:text-zinc-300">
-                Linux workers need Docker Desktop or OrbStack. A 16 GB Mac mini is the size this setup expects.
-              </p>
-              {envError && <p className="mb-3 text-sm text-red-600">{envError}</p>}
+            <Card title={t("environmentCheck")}>
+              <p className="mb-3 text-sm text-zinc-600 dark:text-zinc-300">{t("environmentBody")}</p>
+              {envError && <p className="mb-3 text-sm text-red-600">{localizeText(locale, envError)}</p>}
               <div className="grid gap-3 md:grid-cols-2">
                 {(environment?.cards ?? []).map((card) => (
                   <article key={card.id} data-testid={`env-card-${card.id}`} className={`rounded-2xl border px-3 py-3 ${healthClass(card.health)}`}>
-                    <p className="text-xs uppercase tracking-wide text-zinc-500">{card.title}</p>
-                    <p className="mt-1 text-sm font-semibold capitalize">{card.health}</p>
-                    <p className="mt-1 text-sm">{card.detail}</p>
+                    <p className="text-xs uppercase tracking-wide text-zinc-500">
+                      {card.id === "os" ? t("cardOs") : card.id === "ram" ? t("cardRam") : card.id === "disk" ? t("cardDisk") : card.title}
+                    </p>
+                    <p className="mt-1 text-sm font-semibold">
+                      {card.health === "ok" ? t("healthOk") : card.health === "warn" ? t("healthWarn") : card.health === "bad" ? t("healthBad") : card.health}
+                    </p>
+                    <p className="mt-1 text-sm">{localizeText(locale, card.detail)}</p>
                   </article>
                 ))}
               </div>
               {environment?.tips.map((tip) => (
                 <p key={tip} data-testid="env-tip" className="mt-3 text-sm text-amber-800 dark:text-amber-200">
-                  {tip}
+                  {localizeText(locale, tip)}
                 </p>
               ))}
+              <div className="mt-4 rounded-2xl border border-black/10 px-3 py-3 dark:border-white/10">
+                <p className="text-sm font-semibold">{t("colimaSetup")}</p>
+                <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-300">{t("colimaSetupBody")}</p>
+                {colimaError && <p className="mt-2 text-sm text-red-600">{localizeText(locale, colimaError)}</p>}
+                {colimaLog && (
+                  <pre data-testid="colima-log" className="mt-2 max-h-40 overflow-auto rounded-xl bg-zinc-950 p-3 text-xs leading-relaxed text-zinc-100">
+                    {colimaLog}
+                  </pre>
+                )}
+                <div className="mt-3">
+                  <Button
+                    tone="primary"
+                    testId="install-colima"
+                    disabled={colimaBusy || colimaReady}
+                    onClick={() => {
+                      setColimaBusy(true);
+                      setColimaError(null);
+                      void installColima()
+                        .then((result) => {
+                          setEnvironment(result.environment);
+                          setColimaLog(result.log || result.detail);
+                          if (!result.ok) setColimaError(result.detail);
+                        })
+                        .catch((reason: unknown) => setColimaError(errorText(reason, "MiniRunner command failed")))
+                        .finally(() => setColimaBusy(false));
+                    }}
+                  >
+                    {colimaBusy ? t("colimaInstalling") : colimaReady ? t("colimaReady") : t("installColima")}
+                  </Button>
+                </div>
+              </div>
               <div className="mt-4">
                 <Button
                   testId="env-recheck"
@@ -484,17 +527,17 @@ export function OnboardingWizard({
                     setEnvError(null);
                     void checkEnvironment({ recheck: true })
                       .then(setEnvironment)
-                      .catch((reason: unknown) => setEnvError(errorText(reason)));
+                      .catch((reason: unknown) => setEnvError(errorText(reason, "MiniRunner command failed")));
                   }}
                 >
-                  Check again
+                  {t("checkAgain")}
                 </Button>
               </div>
             </Card>
           </div>
         )}
         {step === 2 && (
-          <Card title="Connect GitHub">
+          <Card title={t("connectGithub")}>
             <GithubConnect
               snapshot={snapshot}
               onSnapshot={onSnapshot}
@@ -519,8 +562,8 @@ export function OnboardingWizard({
                 onClick={() => applyPreset("mac-mini")}
                 className={`rounded-2xl border p-4 text-left ${preset === "mac-mini" ? "border-[#0A84FF] bg-white dark:bg-zinc-900" : "border-black/10 bg-white/70 dark:border-white/10 dark:bg-zinc-900/60"}`}
               >
-                <p className="text-sm font-semibold">16GB Mac mini Recommended</p>
-                <p className="mt-1 text-xs text-zinc-500">2 slots × 6GB, Linux Docker/OrbStack, 30GB LRU cache</p>
+                <p className="text-sm font-semibold">{t("presetMac")} · {t("recommended")}</p>
+                <p className="mt-1 text-xs text-zinc-500">{t("presetMacBody")}</p>
               </button>
               <button
                 type="button"
@@ -528,8 +571,8 @@ export function OnboardingWizard({
                 onClick={() => applyPreset("orbstack")}
                 className={`rounded-2xl border p-4 text-left ${preset === "orbstack" ? "border-[#0A84FF] bg-white dark:bg-zinc-900" : "border-black/10 bg-white/70 dark:border-white/10 dark:bg-zinc-900/60"}`}
               >
-                <p className="text-sm font-semibold">OrbStack</p>
-                <p className="mt-1 text-xs text-zinc-500">Same 2 × 6 GB budget, Linux runtime set to OrbStack.</p>
+                <p className="text-sm font-semibold">{t("presetOrb")}</p>
+                <p className="mt-1 text-xs text-zinc-500">{t("presetOrbBody")}</p>
               </button>
               <button
                 type="button"
@@ -537,25 +580,26 @@ export function OnboardingWizard({
                 onClick={() => applyPreset("light")}
                 className={`rounded-2xl border p-4 text-left ${preset === "light" ? "border-[#0A84FF] bg-white dark:bg-zinc-900" : "border-black/10 bg-white/70 dark:border-white/10 dark:bg-zinc-900/60"}`}
               >
-                <p className="text-sm font-semibold">Light</p>
-                <p className="mt-1 text-xs text-zinc-500">1 slot × 4GB and a 15GB cache when RAM is tight.</p>
+                <p className="text-sm font-semibold">{t("presetLight")}</p>
+                <p className="mt-1 text-xs text-zinc-500">{t("presetLightBody")}</p>
               </button>
             </div>
-            <Card title="Workers and cache">
+            <Card title={t("workersAndCache")}>
               <div className="grid gap-3 md:grid-cols-2">
-                <Field label="Linux runtime">
+                <Field label={t("linuxRuntime")}>
                   <Segmented
                     value={draft.runners.linux_runtime}
                     onChange={(linux_runtime) =>
                       setDraft((current) => ({ ...current, runners: { ...current.runners, linux_runtime } }))
                     }
                     options={[
+                      { id: "colima", label: "Colima" },
                       { id: "docker", label: "Docker" },
                       { id: "orbstack", label: "OrbStack" },
                     ]}
                   />
                 </Field>
-                <Field label="Slots">
+                <Field label={t("slots")}>
                   <input
                     data-testid="worker-slots"
                     className={inputClass}
@@ -569,7 +613,7 @@ export function OnboardingWizard({
                     }
                   />
                 </Field>
-                <Field label="Memory per slot (GB)">
+                <Field label={t("memoryPerSlot")}>
                   <input
                     data-testid="worker-memory"
                     className={inputClass}
@@ -583,7 +627,7 @@ export function OnboardingWizard({
                     }
                   />
                 </Field>
-                <Field label="LRU cache (GB)">
+                <Field label={t("lruCache")}>
                   <input
                     data-testid="cache-gb"
                     className={inputClass}
@@ -604,7 +648,7 @@ export function OnboardingWizard({
         {step === 4 && (
           <div className="space-y-4">
             <Card
-              title="Route job"
+              title={t("routeJob")}
               action={
                 <Button
                   testId="copy-onboarding-yaml"
@@ -615,14 +659,11 @@ export function OnboardingWizard({
                     });
                   }}
                 >
-                  {copied ? "Copied" : "Copy YAML"}
+                  {copied ? t("copied") : t("copyYaml")}
                 </Button>
               }
             >
-              <p className="mb-3 text-sm text-zinc-600 dark:text-zinc-300">
-                Paste this route job into a private repository workflow. The build job should use{" "}
-                <code className="text-xs">{"runs-on: ${{ needs.route.outputs.runner }}"}</code>.
-              </p>
+              <p className="mb-3 text-sm text-zinc-600 dark:text-zinc-300">{t("routeHelp")}</p>
               <pre data-testid="onboarding-yaml" className="max-h-64 overflow-auto rounded-xl bg-zinc-950 p-3 text-xs leading-relaxed text-zinc-100">
                 {yaml}
               </pre>
@@ -630,7 +671,7 @@ export function OnboardingWizard({
             <LaunchAgentCard />
             {error && (
               <p data-testid="onboarding-error" className="text-sm text-red-600">
-                {error}
+                {localizeText(locale, error)}
               </p>
             )}
             <Button
@@ -646,22 +687,22 @@ export function OnboardingWizard({
                     onSnapshot(saved);
                     onClose();
                   })
-                  .catch((reason: unknown) => setError(errorText(reason)))
+                  .catch((reason: unknown) => setError(errorText(reason, "MiniRunner command failed")))
                   .finally(() => setSaving(false));
               }}
             >
-              설정 완료하고 대시보드 열기
+              {t("finishSetup")}
             </Button>
           </div>
         )}
       </div>
       <footer className="flex items-center justify-between gap-3 border-t border-black/10 px-4 py-3 dark:border-white/10">
         <Button testId="step-back" disabled={step === 1} onClick={() => setStep((current) => Math.max(1, current - 1))}>
-          Back
+          {t("back")}
         </Button>
         {step < 4 && (
           <Button tone="primary" testId="step-next" onClick={() => setStep((current) => Math.min(4, current + 1))}>
-            Next
+            {t("next")}
           </Button>
         )}
       </footer>
