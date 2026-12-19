@@ -206,6 +206,7 @@ pub struct Engine<S, J> {
     manual_pause: bool,
     draining: bool,
     billing: BillingUsage,
+    billing_at: u64,
     last_error: Option<String>,
     id_counter: u64,
     work_root: PathBuf,
@@ -234,6 +235,8 @@ where
             config.router.push_on_change,
         );
         let payload = RouterPayload {
+            billing_at: 0,
+            github_jobs: 0,
             free_slots: 0,
             mac_label: config.local_label(),
             overflow_label: select_overflow(&config.providers, &BillingUsage::default()).label,
@@ -261,6 +264,7 @@ where
             manual_pause: false,
             draining: false,
             billing: BillingUsage::default(),
+            billing_at: 0,
             last_error: None,
             id_counter: 0,
             work_root,
@@ -282,11 +286,12 @@ where
     }
 
     fn memory_slots(&self, sample: &Sample) -> u32 {
-        if sample.available_memory_gb <= 0.0 {
-            return self.config.runners.max_concurrent;
-        }
-        let held_gb =
-            self.workers.len() as f64 * f64::from(self.config.runners.container_memory_gb);
+        // Credit only measured usage, never the full limit of an idle container.
+        let held_gb = self
+            .workers
+            .iter()
+            .map(|w| w.memory_used_mb.min(w.memory_limit_mb) as f64 / 1024.0)
+            .sum();
         let cap = linux_memory_cap_gb(sample.available_memory_gb, held_gb);
         let per = self.config.runners.container_memory_gb.max(1);
         cap / per
@@ -301,7 +306,31 @@ where
     }
 
     pub fn set_billing(&mut self, billing: BillingUsage) {
+        self.billing_at = crate::timeutil::now_unix();
         self.billing = billing;
+    }
+
+    // GitHub Free includes $12/month. Keep $0.60 in reserve and budget
+    // 31 billed minutes per 30-minute Linux job, including rounding.
+    fn github_jobs(&self, now: u64) -> u32 {
+        let BillingUsage::Available {
+            gross_amount: Some(gross),
+            net_amount,
+            ..
+        } = self.billing
+        else {
+            return 0;
+        };
+        if !gross.is_finite()
+            || gross < 0.0
+            || net_amount.is_some_and(|v| v > 0.0)
+            || self.billing_at > now
+            || now - self.billing_at > 300
+            || crate::timeutil::year_month(now) != crate::timeutil::year_month(self.billing_at)
+        {
+            return 0;
+        }
+        (11_400u32.saturating_sub((gross * 1000.).ceil() as u32)) / (31 * 6)
     }
 
     pub fn set_credential_flags(&mut self, pat_configured: bool, app_key_configured: bool) {
@@ -355,6 +384,7 @@ where
             config.router.heartbeat_interval_sec,
             config.router.push_on_change,
         );
+        self.billing = BillingUsage::default();
         self.config = config;
         Ok(())
     }
@@ -414,6 +444,9 @@ where
                 };
             }
         }
+        if let ScaleDirective::Allow { max_concurrent } = &mut directive {
+            *max_concurrent = (*max_concurrent).min(self.memory_slots(&input.sample));
+        }
         self.last_directive = directive.clone();
 
         let configured_cap = if directive.accept_jobs() {
@@ -423,7 +456,7 @@ where
         };
         let goal = FleetGoal {
             accept_jobs: directive.accept_jobs(),
-            max_concurrent: configured_cap.min(self.memory_slots(&input.sample)),
+            max_concurrent: configured_cap,
             min_idle: self.config.runners.min_idle,
             max_idle: self.config.runners.max_idle,
             os_mode: self.config.runners.os_mode,
@@ -610,6 +643,8 @@ where
 
     pub fn offline_payload(&self, now: u64) -> RouterPayload {
         RouterPayload {
+            billing_at: 0,
+            github_jobs: 0,
             free_slots: 0,
             mac_label: self.config.local_label(),
             overflow_label: select_overflow(&self.config.providers, &self.billing).label,
@@ -660,6 +695,7 @@ where
                     used_minutes,
                     net_amount,
                     included_minutes,
+                    ..
                 } => (
                     Some(*percent),
                     Some(*used_minutes),
@@ -761,6 +797,8 @@ where
 
     fn build_payload(&self, now: u64, accept_jobs: bool) -> RouterPayload {
         RouterPayload {
+            billing_at: self.billing_at,
+            github_jobs: self.github_jobs(now),
             free_slots: if accept_jobs {
                 self.workers
                     .iter()
@@ -988,10 +1026,38 @@ mod tests {
     }
 
     #[test]
+    fn hosted_jobs_require_fresh_monthly_headroom() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine_in(dir.path(), Config::default());
+        let now = 1_704_067_200;
+        assert_eq!(engine.github_jobs(now), 0);
+        for (gross, expected) in [
+            (None, 0),
+            (Some(11.20), 1),
+            (Some(11.30), 0),
+            (Some(12.), 0),
+        ] {
+            engine.set_billing(BillingUsage::Available {
+                gross_amount: gross,
+                net_amount: Some(0.),
+                used_minutes: 0.,
+                included_minutes: 2000.,
+                percent: 0.,
+            });
+            engine.billing_at = now;
+            assert_eq!(engine.build_payload(now, true).github_jobs, expected);
+            assert_eq!(engine.github_jobs(now + 301), 0);
+            engine.billing_at = now - 1;
+            assert_eq!(engine.github_jobs(now), 0);
+        }
+    }
+
+    #[test]
     fn scaling_routing_drain_and_shutdown_payload() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = engine_in(dir.path(), Config::default());
         engine.set_billing(BillingUsage::Available {
+            gross_amount: None,
             net_amount: None,
             used_minutes: 100.0,
             included_minutes: 2_000.0,
@@ -1048,6 +1114,7 @@ mod tests {
         engine.note_publish_success(payload, 1_030);
 
         engine.set_billing(BillingUsage::Available {
+            gross_amount: None,
             net_amount: None,
             used_minutes: 1_800.0,
             included_minutes: 2_000.0,
@@ -1265,6 +1332,12 @@ mod tests {
         tight.available_memory_gb = 5.0;
         let tick = engine.tick(input(6_000, tight, vec![]));
         assert!(tick.spawned.is_empty());
-        assert_eq!(engine.workers().len(), 0);
+        assert_eq!(engine.snapshot().concurrency_cap, 0);
+        let mut room = Sample::healthy(6010);
+        room.available_memory_gb = 8.0;
+        engine.tick(input(6010, room, vec![]));
+        assert_eq!(engine.snapshot().concurrency_cap, 1);
+        engine.tick(input(6020, Sample::healthy(6020), vec![]));
+        assert_eq!(engine.snapshot().concurrency_cap, 2);
     }
 }

@@ -380,14 +380,12 @@ pub fn memory_budget_error(
     if !config.runners.os_mode.uses_linux() {
         return None;
     }
-    let product = config
-        .runners
-        .container_memory_gb
-        .saturating_mul(config.runners.max_concurrent);
+    // The configured concurrency is a ceiling. Only one worker must fit at setup.
+    let per_worker = config.runners.container_memory_gb;
     let cap = linux_memory_cap_gb(available_gb, held_by_workers_gb);
-    if product > cap {
+    if per_worker > cap {
         Some(format!(
-            "container_memory_gb * max_concurrent is {product} GB. Available memory leaves {cap} GB for workers after the OS and other apps."
+            "One worker needs {per_worker} GB. Available memory leaves {cap} GB for workers after the OS and other apps."
         ))
     } else {
         None
@@ -848,7 +846,7 @@ fn valid_label(label: &str) -> bool {
 
 pub fn route_yaml(config: &Config) -> String {
     let mut yaml = String::from(
-        "# MiniRunner route job. Paste this into a private repository workflow.\n# Jobs that should follow the router need `needs: route` and `runs-on: ${{ needs.route.outputs.runner }}`.\n# Provider priority:\n",
+        "# MiniRunner route job. Paste this into a private repository workflow.\n# Set JOB_COUNT for independent shards. Blacksmith requires explicit opt-in.\n# Provider priority:\n",
     );
     for (index, provider) in config.providers.iter().enumerate() {
         yaml.push_str(&format!(
@@ -874,9 +872,11 @@ pub fn route_yaml(config: &Config) -> String {
 const ROUTE_TEMPLATE: &str = r#"jobs:
   route:
     name: route
-    runs-on: ubuntu-latest
+    if: github.event.repository.private
+    runs-on: __MAC__
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
+      matrix: ${{ steps.pick.outputs.matrix }}
     steps:
       - name: Private repositories only
         run: |
@@ -891,6 +891,9 @@ const ROUTE_TEMPLATE: &str = r#"jobs:
           OFFLINE_TIMEOUT_SEC: "__TIMEOUT__"
           MAC_LABEL: "__MAC__"
           FALLBACK_LABEL: "__FALLBACK__"
+          JOB_COUNT: "1"
+          BLACKSMITH: ${{ vars.MINIRUNNER_BLACKSMITH }}
+          GITHUB_SLOTS: ${{ vars.MINIRUNNER_GITHUB_SLOTS }}
         run: |
           python3 - <<'PY'
           import json, os, time
@@ -898,30 +901,54 @@ const ROUTE_TEMPLATE: &str = r#"jobs:
           timeout = int(os.environ.get("OFFLINE_TIMEOUT_SEC", "300"))
           mac_default = os.environ.get("MAC_LABEL", "")
           fallback = os.environ.get("FALLBACK_LABEL", "ubuntu-latest")
-          runner = fallback
+          count = int(os.environ["JOB_COUNT"])
+          if not 1 <= count <= 256:
+              raise ValueError("JOB_COUNT must be between 1 and 256")
+          enabled = os.getenv("BLACKSMITH", "").strip().lower() == "true"
+          limit = int(os.getenv("GITHUB_SLOTS") or "1")
+          github = 0
+          if limit < 0:
+              raise ValueError("GITHUB_SLOTS cannot be negative")
+          local = 0
           try:
-              state = json.loads(raw) if raw else {}
-              updated = int(state.get("updated_at") or 0)
-              age = time.time() - updated
-              free_slots = int(state.get("free_slots") or 0)
-              mac = state.get("mac_label")
-              if raw and 0 <= age <= timeout and free_slots > 0 and mac == mac_default:
-                  runner = mac
-              else:
+              state = json.loads(raw)
+              age = time.time() - int(state["updated_at"])
+              if 0 <= age <= timeout and state["mac_label"] == mac_default:
+                  if type(state["free_slots"]) is not int or state["free_slots"] < 0:
+                      raise ValueError("invalid local slot count")
+                  local = min(count, state["free_slots"])
+                  checked = int(state["billing_at"])
+                  now = time.time()
+                  if (0 <= now - checked <= 300 and time.gmtime(checked)[:2] == time.gmtime(now)[:2]
+                          and fallback in ("ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04")):
+                      if type(state["github_jobs"]) is int:
+                          github = min(limit, max(0, state["github_jobs"]))
+          except (KeyError, TypeError, ValueError, OverflowError):
+              pass
+          jobs = []
+          for index in range(count):
+              runner = mac_default
+              if local <= index < local + github:
                   runner = fallback
-          except Exception:
-              runner = fallback
+              elif enabled and index >= local + github:
+                  runner = "blacksmith-2vcpu-ubuntu-2404"
+              jobs.append({"shard": index, "runner": runner})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-              handle.write(f"runner={runner}\n")
+              print("runner=" + jobs[0]["runner"], file=handle)
+              print("matrix=" + json.dumps({"include": jobs}), file=handle)
           PY
   build:
     name: build
     needs: route
-    runs-on: ${{ needs.route.outputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.route.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == '__FALLBACK__' && 30 || 360 }}
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: echo "MiniRunner routed this job to $RUNNER_NAME"
+        run: echo "Shard ${{ matrix.shard }} of ${{ strategy.job-total }} on $RUNNER_NAME"
 "#;
 
 #[cfg(test)]
@@ -1011,7 +1038,7 @@ mod tests {
             .unwrap()
             .contains("4 GB"));
         assert!(memory_budget_error(&config, 5.0, 14.0).is_none());
-        assert!(memory_budget_error(&config, 20.0, 0.0).is_none());
+        assert!(memory_budget_error(&config, 7.0, 0.0).is_none());
 
         config = Config::default();
         config.runners.node_max_old_space_mb = 9_000;
@@ -1038,6 +1065,11 @@ mod tests {
         assert!(yaml.contains("name: route"));
         assert!(yaml.contains("free_slots"));
         assert!(!yaml.contains("overflow_label"));
+        let example = include_str!("../../../examples/router-workflow.yml");
+        assert_eq!(
+            yaml.split_once("\njobs:").unwrap().1,
+            example.split_once("\njobs:").unwrap().1
+        );
 
         let mut config = Config::default();
         config.router.state_variable = "CUSTOM_STATE".into();

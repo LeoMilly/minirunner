@@ -49,9 +49,17 @@ GitHub가 이 라벨을 가진 온라인 유휴 러너를 선택합니다. Mac�
 
 **작업 4개가 동시에 들어오면?** 기본 설정에서는 유휴 러너 1개가 먼저 작업을 받습니다. 자원이 충분하면 두 번째 러너가 시작되어 최대 2개까지 동시에 실행합니다. 남은 작업은 새 러너가 준비될 때마다 GitHub가 배정합니다. 접수 순서는 보장되지 않습니다. 순서가 중요하면 같은 워크플로에서 `needs`로 선행 작업을 지정하세요.
 
-### 선택 기능 · GitHub 호스팅 러너로 자동 전환
+**Current limit / max**는 지금 허용되는 동시 실행 수와 설정한 상한입니다. CPU 사용률이 높아지거나 여유 메모리가 줄면 새 작업을 받을 수 있는 수가 줄어듭니다. 이미 실행 중인 작업은 끝까지 진행합니다.
 
-대기 대신 GitHub 호스팅 러너도 사용하려면 [Router 예제](examples/router-workflow.yml)를 참고하세요. **Workflow → Copy Router jobs YAML**은 기존 워크플로에 합칠 `jobs` 블록을 복사합니다. `route` 작업이 `MINIRUNNER_STATE`를 확인해 여유 슬롯이 없거나 상태가 오래되면 `ubuntu-latest`를 선택합니다. 슬롯을 예약하거나 이미 대기 중인 작업을 옮기지는 않습니다. 라우팅과 호스팅 빌드 모두 비용이 발생할 수 있습니다.
+### 선택 기능 · Mac, GitHub, Blacksmith에 작업 분배
+
+[Router 예제](examples/router-workflow.yml)를 사용하거나 **Workflow → Copy Router jobs YAML**로 기존 워크플로에 `jobs` 블록을 병합하세요. 기본값은 작업 1개입니다. 한 번의 실행에서 독립적인 테스트 4개를 나누려면 다음과 같이 설정하세요.
+
+1. 예제의 `JOB_COUNT`를 `"4"`로 바꾸고 빌드 단계에서 `matrix.shard`(0~3)로 테스트를 나누세요. 같은 배포를 여러 번 실행하지 않도록 주의하세요.
+2. [Blacksmith](https://docs.blacksmith.sh/)를 저장소에 연결한 뒤 GitHub Actions 변수에 `MINIRUNNER_BLACKSMITH=true`와 `MINIRUNNER_GITHUB_SLOTS=1`을 설정하세요.
+3. 유휴 슬롯이 2개이고 GitHub 포함 사용량이 충분하면 Mac 2개, GitHub 1개, Blacksmith 1개로 나뉩니다. GitHub 한도를 확인할 수 없거나 부족하면 해당 작업도 Blacksmith로 갑니다. Blacksmith를 끄면 남은 작업은 Mac을 기다립니다.
+
+**기존 Router는 최신 예제로 교체하세요.** 배정 작업은 Mac에서 실행하므로 Mac이 오프라인이면 대기합니다. 개인 저장소는 토큰에 **Plan 읽기** 권한이 필요합니다. [GitHub Free 포함액](https://docs.github.com/en/billing/reference/product-usage-included)을 기준으로 추정하며 보고 지연이나 동시 실행으로 초과할 수 있습니다. 비용 차단을 위해 GitHub Actions 예산의 초과 사용 중지를 설정하세요. Blacksmith는 별도 과금됩니다. [배정 기준과 제한](docs/operations.ko.md#라우팅)
 
 ## 실행 중인 작업과 캐시 확인
 

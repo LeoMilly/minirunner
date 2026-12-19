@@ -293,7 +293,7 @@ fn wizard(s: &Ui, t: tok::Theme) -> El {
         }
         _ => {
             page = page
-                .child(text("Slots").font(type_::LABEL).color(t.text))
+                .child(text("Maximum slots (automatic scaling)").font(type_::LABEL).color(t.text))
                 .child(field("slots", &s.slots, t, |ui| &mut ui.slots))
                 .child(
                     text("Memory per slot (GB)")
@@ -302,7 +302,7 @@ fn wizard(s: &Ui, t: tok::Theme) -> El {
                 )
                 .child(field("memory", &s.memory, t, |ui| &mut ui.memory))
                 .child(
-                    text("Reserve enough memory for macOS and other apps.")
+                    text("CPU and available memory determine how many workers can run, up to this limit.")
                         .font(type_::BODY)
                         .color(t.text_secondary),
                 )
@@ -373,7 +373,11 @@ fn dashboard(s: &Ui, t: tok::Theme) -> El {
                             .gap(12.)
                             .child(metric("Running", active.to_string(), t))
                             .child(metric("Free slots", snap.free_slots.to_string(), t))
-                            .child(metric("Worker limit", snap.max_concurrent.to_string(), t)),
+                            .child(metric(
+                                "Current limit / max",
+                                format!("{} / {}", snap.concurrency_cap, snap.max_concurrent),
+                                t,
+                            )),
                     )
                     .child(
                         text("This Mac")
@@ -467,7 +471,7 @@ fn dashboard(s: &Ui, t: tok::Theme) -> El {
                         }
                     }))
                     .child(text("Advanced · Optional Router").font(TextStyle::new(17., 600.)).color(t.text))
-                    .child(text(format!("Use the Router jobs to select {} when no slot is available. GitHub-hosted jobs may incur charges.", snap.overflow_label)).font(type_::BODY).color(t.text_secondary).wrap())
+                    .child(text(format!("Route on this Mac. Use {} only with estimated GitHub credit. Extra jobs queue locally unless Blacksmith is enabled. Charges are possible.", snap.overflow_label)).font(type_::BODY).color(t.text_secondary).wrap())
                     .child(line("Actions variable", &snap.config.router.state_variable, t))
                     .child(button("copy-router", "Copy Router jobs YAML", t, |ui, tx| {
                         if let Some(s) = &ui.snapshot {

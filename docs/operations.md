@@ -49,9 +49,13 @@ For optional login startup, install the app in Applications and copy [the Launch
 
 ## Routing
 
-The [default workflow](../examples/ci-workflow.yml) uses `runs-on: minirunner-linux` and waits for an idle runner. The following applies only to optional hosted fallback.
+The [basic example](../examples/ci-workflow.yml) waits for local runners. Every 10 seconds by default, MiniRunner reserves 1 GB of available RAM and divides the remainder by the per-worker budget. CPU capacity drops in steps as utilization approaches 80%. Three consecutive high samples pause admissions and three healthy samples resume them. Running jobs can temporarily exceed the new limit.
 
-Replace older route jobs with the [current example](../examples/router-workflow.yml). Legacy external provider entries are ignored. The workflow checks free slots, the local label and the timestamp in `MINIRUNNER_STATE`. It uses the configured GitHub-hosted fallback when the Mac is unavailable. Both routing and hosted builds can incur charges.
+The [Router example](../examples/router-workflow.yml) schedules on the Mac and waits if it is offline. Each run splits `JOB_COUNT` independent shards (1–256). It uses matching idle slots in fresh `MINIRUNNER_STATE` first, then up to `MINIRUNNER_GITHUB_SLOTS` GitHub jobs per batch (default 1, zero disables). Remaining jobs use Blacksmith only with `MINIRUNNER_BLACKSMITH=true`, otherwise they queue locally.
+
+MiniRunner polls the owner's [monthly usage summary](https://docs.github.com/en/rest/billing/usage) every two minutes. Grant Plan read for individuals or Administration read for organizations. Failed reads, data over five minutes old, a new UTC month or insufficient headroom disable GitHub hosting. Only a job count and check timestamp are added to the routing variable.
+
+From the [GitHub Free $12 monthly allowance](https://docs.github.com/en/billing/reference/product-usage-included), subtract gross Actions usage and a $0.60 reserve. Each standard Linux x64 job is budgeted for 31 minutes at [$0.006 per minute](https://docs.github.com/en/billing/reference/actions-runner-pricing) with a 30-minute timeout. Shared billing, reporting delays and concurrent runs can invalidate estimates. Configure a GitHub Actions budget with stop usage enabled to block overages. Test locally with `python3 scripts/test-router.py`.
 
 ## Runner operations
 
@@ -59,7 +63,7 @@ Complete onboarding before starting workers. Use trusted private repositories. O
 
 Linux uses the official runner image pinned by digest. Keep that digest up to date. Install any build tools your workflow needs. Repository caches are separated by repository and OS. Organization workers use disposable caches. Native macOS requires an unpacked runner under `~/.local/share/minirunner/actions-runner`. Each worker gets a separate copy and HOME, but native jobs still run as the logged-in OS user. Use a dedicated account and machine for trusted workloads.
 
-Only an online, idle GitHub runner counts as free. A routing variable is a snapshot and cannot reserve a slot across simultaneous workflow runs. The monthly compute amount uses GitHub's reported net charges for Actions minutes when available. Repository mode does not retrieve organization billing.
+Only an online, idle GitHub runner counts as free. A routing variable is a snapshot and cannot reserve a slot across simultaneous workflow runs. The monthly compute amount uses GitHub's reported net charges for Actions minutes when available.
 
 ### Opt-in tests
 

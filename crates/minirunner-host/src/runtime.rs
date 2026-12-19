@@ -212,7 +212,7 @@ impl Host {
             let now = now_unix();
             let sample = probe.sample(now);
             self.refresh_flags();
-            if now.saturating_sub(last_billing) >= 600 {
+            if now.saturating_sub(last_billing) >= 120 {
                 self.refresh_billing().await;
                 last_billing = now;
             }
@@ -354,20 +354,25 @@ impl Host {
         let Ok(config) = self.with_engine(|engine| engine.config().clone()) else {
             return;
         };
-        let Ok(token) = self.access_token(&config).await else {
-            return;
-        };
-        let Ok(client) = github_client(token, &config) else {
-            return;
-        };
         let (year, month) = year_month(now_unix());
-        let usage = client
-            .billing_usage(year, month)
+        let client = self
+            .access_token(&config)
             .await
-            .unwrap_or_else(|err| BillingUsage::Unavailable {
-                reason: err.to_string(),
-            });
-        let _ = self.with_engine(|engine| engine.set_billing(usage));
+            .and_then(|token| github_client(token, &config));
+        let usage = match client {
+            Ok(client) => client
+                .billing_usage(year, month)
+                .await
+                .unwrap_or_else(|err| BillingUsage::Unavailable {
+                    reason: err.to_string(),
+                }),
+            Err(reason) => BillingUsage::Unavailable { reason },
+        };
+        let _ = self.with_engine(|engine| {
+            if engine.config().github == config.github && year_month(now_unix()) == (year, month) {
+                engine.set_billing(usage)
+            }
+        });
     }
 
     async fn refresh_jobs(&self) {

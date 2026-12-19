@@ -49,16 +49,20 @@ max_idle = 2
 
 ## 라우팅
 
-기본 [워크플로](../examples/ci-workflow.yml)는 `runs-on: minirunner-linux`로 유휴 러너를 기다립니다. 아래 내용은 GitHub 호스팅 러너로 자동 전환할 때만 적용됩니다.
+[기본 예제](../examples/ci-workflow.yml)는 로컬 러너를 기다립니다. 기본 10초마다 여유 메모리에서 1GB를 남기고 워커당 메모리로 나눠 상한을 계산합니다. CPU 사용률이 기본 임계값 80%에 가까워지면 한도를 단계적으로 낮춥니다. 높은 부하가 3회 연속이면 새 작업을 중단하고 3회 연속 정상일 때 재개합니다. 실행 중인 작업 수는 일시적으로 한도보다 클 수 있습니다.
 
-기존 라우팅 작업을 [최신 예제](../examples/router-workflow.yml)로 교체하세요. 이전 외부 제공자 설정은 무시합니다. 워크플로는 `MINIRUNNER_STATE`에서 여유 슬롯, 로컬 라벨, 갱신 시간을 확인합니다. Mac을 사용할 수 없으면 지정한 GitHub 호스팅 러너로 보냅니다. 라우팅과 호스팅 빌드 모두 비용이 발생할 수 있습니다.
+[Router 예제](../examples/router-workflow.yml)의 배정 작업은 Mac에서 실행됩니다. Mac이 꺼져 있으면 대기합니다. 한 번의 실행에서 `JOB_COUNT`개(1~256)의 독립 작업을 분배합니다. 라벨이 일치하고 최신인 `MINIRUNNER_STATE`의 유휴 슬롯부터 채우고, GitHub에 묶음당 최대 `MINIRUNNER_GITHUB_SLOTS`개(기본 1, 0이면 비활성)를 보냅니다. 남은 작업은 `MINIRUNNER_BLACKSMITH=true`일 때만 Blacksmith에 보내며, 그 외에는 로컬에서 대기합니다.
+
+MiniRunner는 2분마다 저장소 소유자 전체의 [월간 사용량 요약](https://docs.github.com/en/rest/billing/usage)을 조회합니다. 개인 계정에는 Plan 읽기, 조직에는 Administration 읽기 권한이 필요합니다. 사용량 조회 실패, 5분 경과, 월 변경, 잔액 부족 시 GitHub 호스팅을 건너뜁니다. 상태 변수에는 배정 가능한 작업 수와 조회 시각만 추가합니다.
+
+[GitHub Free 월 $12](https://docs.github.com/en/billing/reference/product-usage-included)에서 Actions 할인 전 사용액과 $0.60을 뺍니다. 표준 Linux x64의 [분당 $0.006](https://docs.github.com/en/billing/reference/actions-runner-pricing) 기준으로 작업당 31분을 계산하고 30분 제한을 적용합니다. 공유 결제 계정, 보고 지연, 동시 실행은 추정치에 반영되지 않을 수 있습니다. 초과 과금을 막으려면 GitHub에서 Actions 예산과 사용 중지를 설정하세요. 로컬 검증은 `python3 scripts/test-router.py`로 실행합니다.
 
 ## 운영 시 주의할 점
 
 - 조직 모드에서는 공개 저장소 접근이 차단된 비공개 전용 기본 러너 그룹 또는 같은 조건을 만족하는 `MiniRunner` 그룹이 필요합니다. 대상 저장소, 인증 정보, Docker 컨텍스트나 라벨을 바꾸기 전에 일시정지하고 모든 작업이 끝날 때까지 기다리세요.
 - Linux는 다이제스트로 고정한 공식 러너 이미지를 사용합니다. 필요한 빌드 도구는 워크플로에서 설치하세요. 저장소 모드의 캐시는 저장소와 OS별로 분리되며, 조직 모드는 작업마다 별도의 임시 캐시를 씁니다.
 - macOS 네이티브 모드는 `~/.local/share/minirunner/actions-runner`에 압축을 푼 러너가 필요합니다. 각 워커의 실행 폴더와 HOME은 분리되지만 로그인한 사용자의 권한으로 실행됩니다. 신뢰하는 작업만 전용 계정에서 실행하세요.
-- 월간 실행 비용은 GitHub가 제공한 Actions 실행 시간 항목의 할인 후 청구액입니다. 저장소 모드에서는 조직 결제 정보를 조회하지 않습니다.
+- 월간 실행 비용은 GitHub가 제공한 Actions 실행 시간 항목의 할인 후 청구액입니다.
 
 ### 선택적 통합 테스트
 

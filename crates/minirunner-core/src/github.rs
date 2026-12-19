@@ -43,6 +43,7 @@ impl UpsertOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BillingUsage {
     Available {
+        gross_amount: Option<f64>,
         net_amount: Option<f64>,
         used_minutes: f64,
         included_minutes: f64,
@@ -169,7 +170,7 @@ pub fn variables_collection_url(scope: Scope, target: &str) -> String {
 pub fn billing_usage_url(scope: Scope, target: &str, year: i32, month: u32) -> Option<String> {
     match scope {
         Scope::Org => Some(format!(
-            "https://api.github.com/organizations/{target}/settings/billing/usage?year={year}&month={month}"
+            "https://api.github.com/organizations/{target}/settings/billing/usage/summary?year={year}&month={month}"
         )),
         Scope::Repo => None,
     }
@@ -274,6 +275,7 @@ pub fn parse_billing_usage(body: &str, included_minutes: f64) -> Result<BillingU
             });
         }
         return Ok(BillingUsage::Available {
+            gross_amount: None,
             net_amount: None,
             used_minutes: used,
             included_minutes: included,
@@ -285,6 +287,9 @@ pub fn parse_billing_usage(body: &str, included_minutes: f64) -> Result<BillingU
             "billing payload has neither usageItems nor total_minutes_used".into(),
         ));
     };
+    // Count gross usage across the entire owner, including any discounted usage.
+    // Unknown costs must never be treated as an unused allowance.
+    let mut gross = Some(0.0);
     let mut used = 0.0;
     let mut net_amount = Some(0.0);
     let mut has_minutes = false;
@@ -301,6 +306,14 @@ pub fn parse_billing_usage(body: &str, included_minutes: f64) -> Result<BillingU
             .get("unitType")
             .and_then(|value| value.as_str())
             .unwrap_or("");
+        if product.is_empty()
+            || product.eq_ignore_ascii_case("actions")
+            || sku.to_ascii_lowercase().contains("action")
+        {
+            gross = gross
+                .zip(item["grossAmount"].as_f64().filter(|v| *v >= 0.0))
+                .map(|(sum, charge)| sum + charge);
+        }
         let is_actions = product.to_ascii_lowercase().contains("action")
             || sku.to_ascii_lowercase().contains("action");
         let is_minutes = unit.to_ascii_lowercase().contains("minute") || unit.is_empty();
@@ -317,6 +330,7 @@ pub fn parse_billing_usage(body: &str, included_minutes: f64) -> Result<BillingU
         }
     }
     Ok(BillingUsage::Available {
+        gross_amount: gross,
         net_amount: if has_minutes { net_amount } else { None },
         used_minutes: used,
         included_minutes,
@@ -568,11 +582,21 @@ where
     }
 
     async fn billing_usage(&self, year: i32, month: u32) -> Result<BillingUsage, GithubError> {
-        let Some(url) = billing_usage_url(self.endpoint.scope, &self.endpoint.target, year, month)
-        else {
-            return Ok(BillingUsage::Unavailable {
-                reason: "repository scope has no included-minutes billing endpoint".into(),
-            });
+        let url = if let Some(url) =
+            billing_usage_url(self.endpoint.scope, &self.endpoint.target, year, month)
+        {
+            url
+        } else {
+            let repo = self.get(self.base()).await?;
+            let owner = &repo["owner"];
+            let login = owner["login"]
+                .as_str()
+                .ok_or_else(|| GithubError::Parse("missing repository owner".into()))?;
+            match owner["type"].as_str() {
+                Some("Organization") => billing_usage_url(Scope::Org, login, year, month).unwrap(),
+                Some("User") => format!("https://api.github.com/users/{login}/settings/billing/usage/summary?year={year}&month={month}"),
+                _ => return Ok(BillingUsage::Unavailable { reason: "unknown billing owner".into() }),
+            }
         };
         let response = match self
             .transport
@@ -883,7 +907,7 @@ mod tests {
         );
         assert!(billing_usage_url(Scope::Org, "acme", 2026, 12)
             .unwrap()
-            .contains("/organizations/acme/settings/billing/usage?year=2026&month=12"));
+            .contains("/organizations/acme/settings/billing/usage/summary?year=2026&month=12"));
         assert!(billing_usage_url(Scope::Repo, "acme/web", 2026, 12).is_none());
         assert!(recent_jobs_url(Scope::Org, "acme").is_none());
     }
@@ -896,11 +920,13 @@ mod tests {
         ]}"#;
         match parse_billing_usage(usage, 2_000.0).unwrap() {
             BillingUsage::Available {
+                gross_amount,
                 used_minutes,
                 net_amount,
                 percent,
                 ..
             } => {
+                assert_eq!(gross_amount, None);
                 assert_eq!(used_minutes, 400.0);
                 assert_eq!(net_amount, Some(1.25));
                 assert!((percent - 20.0).abs() < 0.001);
@@ -972,17 +998,23 @@ mod tests {
 
         let repo = GithubClient::new(
             Scripted {
-                responses: Mutex::new(VecDeque::new()),
+                responses: Mutex::new(VecDeque::from([
+                    HttpResponse {status: 200, body: r#"{"owner":{"type":"User","login":"acme"}}"#.into()},
+                    HttpResponse {status: 200, body: r#"{"usageItems":[{"product":"actions","grossAmount":11.2,"netAmount":0}]}"#.into()},
+                ])),
                 calls: Mutex::new(Vec::new()),
             },
             GithubEndpoint::new(Scope::Repo, "acme/web"),
             2_000.0,
         );
         match repo.billing_usage(2026, 12).await.unwrap() {
-            BillingUsage::Unavailable { reason } => assert!(reason.contains("repository scope")),
+            BillingUsage::Available { gross_amount, .. } => assert_eq!(gross_amount, Some(11.2)),
             other => panic!("unexpected {other:?}"),
         }
 
+        assert!(repo.transport.calls.lock().unwrap()[1]
+            .url
+            .ends_with("/users/acme/settings/billing/usage/summary?year=2026&month=12"));
         let org = GithubClient::new(
             Scripted {
                 responses: Mutex::new(VecDeque::from([HttpResponse {

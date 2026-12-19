@@ -49,9 +49,17 @@ GitHub selects an online, idle runner with this label. Jobs queue if the Mac is 
 
 **What if four jobs arrive together?** By default, one idle runner takes a job. A second runner starts if resources allow, for up to two simultaneous jobs. GitHub assigns the remaining jobs as fresh runners come online. Arrival order is not guaranteed. Use `needs` to enforce dependencies within a workflow.
 
-### Optional · Fall back to GitHub-hosted runners
+**Current limit / max** shows the live concurrency limit and your configured ceiling. As CPU load rises or available memory drops, MiniRunner reduces new admissions and lets running jobs finish.
 
-Use the [Router example](examples/router-workflow.yml) if you prefer hosted capacity over waiting. **Workflow → Copy Router jobs YAML** copies the `jobs` block to merge into an existing workflow. The `route` job checks `MINIRUNNER_STATE` and selects `ubuntu-latest` if no slot is free or the state is stale. It cannot reserve slots or move already queued jobs. Routing and hosted builds can incur charges.
+### Optional · Split work across Mac, GitHub and Blacksmith
+
+Use the [Router example](examples/router-workflow.yml) or merge the **Workflow → Copy Router jobs YAML** block into your workflow. It defaults to one job. To split four independent test shards in one run, follow these steps.
+
+1. Set `JOB_COUNT` to `"4"` and partition the test command by `matrix.shard` (0–3). Avoid repeating a deployment.
+2. Connect [Blacksmith](https://docs.blacksmith.sh/) to the repository and set the GitHub Actions variables `MINIRUNNER_BLACKSMITH=true` and `MINIRUNNER_GITHUB_SLOTS=1`.
+3. With two idle slots and sufficient estimated GitHub credit, two shards run locally, one on GitHub and one on Blacksmith. Missing or insufficient credit sends the GitHub shard to Blacksmith too. With Blacksmith disabled, remaining shards wait for the Mac.
+
+**Replace older Router workflows with the current example.** The route job runs on the Mac and waits if it is offline. Personal repositories need **Plan read** permission on the token. Estimates use the [GitHub Free allowance](https://docs.github.com/en/billing/reference/product-usage-included). Reporting lag and concurrent runs can exceed it. Enable stop usage on your GitHub Actions budget to block overages. Blacksmith bills separately. [Scheduling details](docs/operations.md#routing)
 
 ## Watch a job finish
 

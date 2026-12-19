@@ -8,6 +8,10 @@ use crate::github::{BillingUsage, GithubApi, GithubError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterPayload {
+    #[serde(default)]
+    pub billing_at: u64,
+    #[serde(default)]
+    pub github_jobs: u32,
     pub free_slots: u32,
     pub mac_label: String,
     pub overflow_label: String,
@@ -20,7 +24,9 @@ impl RouterPayload {
     }
 
     pub fn materially_eq(&self, other: &Self) -> bool {
-        self.free_slots == other.free_slots
+        self.billing_at == other.billing_at
+            && self.github_jobs == other.github_jobs
+            && self.free_slots == other.free_slots
             && self.mac_label == other.mac_label
             && self.overflow_label == other.overflow_label
     }
@@ -237,6 +243,8 @@ impl<G: GithubApi> StatePublisher<G> {
         now: u64,
     ) -> Result<SyncRecord, RouterError> {
         let payload = RouterPayload {
+            billing_at: 0,
+            github_jobs: 0,
             free_slots: 0,
             mac_label: mac_label.to_string(),
             overflow_label: overflow_label.to_string(),
@@ -258,6 +266,8 @@ mod tests {
 
     fn payload(slots: u32, overflow: &str, at: u64) -> RouterPayload {
         RouterPayload {
+            billing_at: 0,
+            github_jobs: 0,
             free_slots: slots,
             mac_label: "minirunner-linux".into(),
             overflow_label: overflow.into(),
@@ -269,6 +279,7 @@ mod tests {
     fn fallback_stays_on_github_at_any_usage() {
         let providers = Config::default().providers;
         let under = BillingUsage::Available {
+            gross_amount: None,
             net_amount: None,
             used_minutes: 100.0,
             included_minutes: 2_000.0,
@@ -277,6 +288,7 @@ mod tests {
         assert_eq!(select_overflow(&providers, &under).label, "ubuntu-latest");
 
         let exact_cap = BillingUsage::Available {
+            gross_amount: None,
             net_amount: None,
             used_minutes: 1_600.0,
             included_minutes: 2_000.0,
@@ -288,6 +300,7 @@ mod tests {
         );
 
         let over = BillingUsage::Available {
+            gross_amount: None,
             net_amount: None,
             used_minutes: 1_900.0,
             included_minutes: 2_000.0,

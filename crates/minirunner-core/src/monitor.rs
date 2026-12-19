@@ -181,7 +181,11 @@ impl HysteresisController {
             };
         }
 
-        let mut max_concurrent = self.configured_max;
+        // Scale down before the sustained-pressure pause. Keep one slot during
+        // transient spikes so a single sample cannot stop the entire idle pool.
+        let headroom = (1.0 - sample.cpu_percent / self.cpu_pause_percent).clamp(0.0, 1.0);
+        let mut max_concurrent = (self.configured_max as f32 * headroom).ceil() as u32;
+        max_concurrent = max_concurrent.max(1);
         if self.pause_when_user_active && sample.user_active {
             max_concurrent = max_concurrent.min(1);
         }
@@ -524,6 +528,20 @@ mod tests {
         assert!(!scaler.observe(&Sample::healthy(1)).accept_jobs());
         assert!(!scaler.observe(&Sample::healthy(2)).accept_jobs());
         assert!(scaler.observe(&Sample::healthy(3)).accept_jobs());
+    }
+
+    #[test]
+    fn cpu_headroom_scales_both_ways_under_the_ceiling() {
+        let mut scaler = controller();
+        scaler.configured_max = 4;
+        for (cpu, cap) in [(10., 4), (30., 3), (50., 2), (70., 1), (10., 4)] {
+            assert_eq!(
+                scaler
+                    .observe(&hot(cpu, PressureLevel::Normal))
+                    .max_concurrent(),
+                cap
+            );
+        }
     }
 
     #[test]
