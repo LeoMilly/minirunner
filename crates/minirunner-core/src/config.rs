@@ -15,7 +15,7 @@ auth_mode = "github_app" # "github_app" | "pat"
 
 [runners]
 os_mode = "linux" # "linux" | "macos" | "both"
-linux_runtime = "colima" # "colima" | "docker" | "orbstack"
+linux_runtime = "colima" # "colima" | "docker"
 max_concurrent = 2
 container_memory_gb = 6
 min_idle = 1
@@ -48,15 +48,9 @@ kind = "local"
 label = "minirunner-linux"
 
 [[providers]]
-name = "GitHub Free"
+name = "GitHub Actions"
 kind = "github_free"
 label = "ubuntu-latest"
-monthly_cap_percent = 80
-
-[[providers]]
-name = "Blacksmith"
-kind = "label"
-label = "blacksmith-4vcpu-ubuntu-2404"
 "#;
 
 const SECRET_KEYS: &[&str] = &[
@@ -144,7 +138,6 @@ impl OsMode {
 pub enum LinuxRuntime {
     Colima,
     Docker,
-    Orbstack,
 }
 
 impl LinuxRuntime {
@@ -152,17 +145,15 @@ impl LinuxRuntime {
         match self {
             Self::Colima => "colima",
             Self::Docker => "docker",
-            Self::Orbstack => "orbstack",
         }
     }
 
     /// Docker context MiniRunner should pass for this runtime.
-    /// `None` leaves the current `docker` context unchanged.
+    /// Never change the user’s active Docker context.
     pub fn docker_context(self) -> Option<&'static str> {
         match self {
             Self::Colima => Some("colima"),
-            Self::Docker => None,
-            Self::Orbstack => Some("orbstack"),
+            Self::Docker => Some("desktop-linux"),
         }
     }
 }
@@ -179,7 +170,6 @@ pub enum MemPressurePause {
 pub enum ProviderKind {
     Local,
     GithubFree,
-    Label,
 }
 
 impl ProviderKind {
@@ -187,7 +177,6 @@ impl ProviderKind {
         match self {
             Self::Local => "local",
             Self::GithubFree => "github_free",
-            Self::Label => "label",
         }
     }
 }
@@ -254,8 +243,6 @@ pub struct Provider {
     pub name: String,
     pub kind: ProviderKind,
     pub label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub monthly_cap_percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,9 +327,8 @@ impl Default for Provider {
     fn default() -> Self {
         Self {
             name: String::new(),
-            kind: ProviderKind::Label,
+            kind: ProviderKind::GithubFree,
             label: String::new(),
-            monthly_cap_percent: None,
         }
     }
 }
@@ -361,19 +347,11 @@ impl Default for Config {
                     name: "This Mac".into(),
                     kind: ProviderKind::Local,
                     label: "minirunner-linux".into(),
-                    monthly_cap_percent: None,
                 },
                 Provider {
-                    name: "GitHub Free".into(),
+                    name: "GitHub Actions".into(),
                     kind: ProviderKind::GithubFree,
                     label: "ubuntu-latest".into(),
-                    monthly_cap_percent: Some(80),
-                },
-                Provider {
-                    name: "Blacksmith".into(),
-                    kind: ProviderKind::Label,
-                    label: "blacksmith-4vcpu-ubuntu-2404".into(),
-                    monthly_cap_percent: None,
                 },
             ],
         }
@@ -427,12 +405,24 @@ impl Config {
                 "embedded credential material".into(),
             ));
         }
-        let value: toml::Value =
+        let mut value: toml::Value =
             toml::from_str(raw).map_err(|err| ConfigError::Toml(err.to_string()))?;
         let mut secrets = Vec::new();
         collect_secret_keys(&value, "", &mut secrets);
         if !secrets.is_empty() {
             return Err(ConfigError::SecretsInFile(secrets.join(", ")));
+        }
+        // Drop legacy third-party routes before deserializing older installations.
+        if let Some(providers) = value
+            .get_mut("providers")
+            .and_then(toml::Value::as_array_mut)
+        {
+            providers.retain(|p| p.get("kind").and_then(toml::Value::as_str) != Some("label"));
+            for p in providers {
+                if let Some(t) = p.as_table_mut() {
+                    t.remove("monthly_cap_percent");
+                }
+            }
         }
         value
             .try_into()
@@ -567,9 +557,9 @@ impl Config {
             .iter()
             .filter(|provider| provider.kind != ProviderKind::Local)
             .count();
-        if overflow_count == 0 {
+        if overflow_count != 1 {
             errors.push(
-                "add a github_free or label provider so overflow routing has a runs-on label"
+                "choose exactly one github_free provider so overflow routing has a runs-on label"
                     .into(),
             );
         }
@@ -595,13 +585,10 @@ impl Config {
                     provider.label
                 ));
             }
-            if let Some(cap) = provider.monthly_cap_percent {
-                if !(1..=100).contains(&cap) {
-                    errors.push(format!(
-                        "provider '{}' monthly_cap_percent must be between 1 and 100",
-                        provider.name
-                    ));
-                }
+            if provider.kind == ProviderKind::GithubFree
+                && !HOSTED_LABELS.contains(&provider.label.as_str())
+            {
+                errors.push("Choose a GitHub-hosted fallback label".into());
             }
             if names.iter().any(|name: &String| name == &provider.name) {
                 errors.push(format!("duplicate provider name '{}'", provider.name));
@@ -864,12 +851,8 @@ pub fn route_yaml(config: &Config) -> String {
         "# MiniRunner route job. Paste this into a private repository workflow.\n# Jobs that should follow the router need `needs: route` and `runs-on: ${{ needs.route.outputs.runner }}`.\n# Provider priority:\n",
     );
     for (index, provider) in config.providers.iter().enumerate() {
-        let cap = provider
-            .monthly_cap_percent
-            .map(|value| format!(" monthly cap {value}%"))
-            .unwrap_or_default();
         yaml.push_str(&format!(
-            "# {}. {} [{}] runs-on: {}{cap}\n",
+            "# {}. {} [{}] runs-on: {}\n",
             index + 1,
             provider.name,
             provider.kind.as_str(),
@@ -921,12 +904,9 @@ const ROUTE_TEMPLATE: &str = r#"jobs:
               updated = int(state.get("updated_at") or 0)
               age = time.time() - updated
               free_slots = int(state.get("free_slots") or 0)
-              mac = state.get("mac_label") or mac_default
-              overflow = state.get("overflow_label") or fallback
-              if raw and age <= timeout and free_slots > 0:
+              mac = state.get("mac_label")
+              if raw and 0 <= age <= timeout and free_slots > 0 and mac == mac_default:
                   runner = mac
-              elif raw and isinstance(state, dict) and "overflow_label" in state:
-                  runner = overflow
               else:
                   runner = fallback
           except Exception:
@@ -959,6 +939,19 @@ mod tests {
         assert!(text.contains("private_repos_only = true"));
         assert!(!text.contains("ghp_"));
         assert!(!text.to_ascii_lowercase().contains("private_key"));
+    }
+
+    #[test]
+    fn old_external_route_is_never_advertised() {
+        let raw=format!("{EXAMPLE_TOML}\n[[providers]]\nname='third party'\nkind='label'\nlabel='external-runner'");
+        let config = Config::parse(&raw).unwrap();
+        assert_eq!(config, Config::default());
+        assert!(!config.route_yaml().contains("external-runner"));
+        assert_eq!(
+            config.runners.linux_runtime.docker_context(),
+            Some("colima")
+        );
+        assert_eq!(LinuxRuntime::Docker.docker_context(), Some("desktop-linux"));
     }
 
     #[test]
@@ -1040,11 +1033,11 @@ mod tests {
         assert!(yaml.contains("OFFLINE_TIMEOUT_SEC: \"300\""));
         assert!(yaml.contains("minirunner-linux"));
         assert!(yaml.contains("ubuntu-latest"));
-        assert!(yaml.contains("blacksmith-4vcpu-ubuntu-2404"));
+        assert_eq!(Config::default().providers.len(), 2);
         assert!(yaml.contains("github.event.repository.private"));
         assert!(yaml.contains("name: route"));
         assert!(yaml.contains("free_slots"));
-        assert!(yaml.contains("overflow_label"));
+        assert!(!yaml.contains("overflow_label"));
 
         let mut config = Config::default();
         config.router.state_variable = "CUSTOM_STATE".into();

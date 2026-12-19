@@ -9,8 +9,7 @@ on:
 # Jobs that should follow the router need `needs: route` and `runs-on: ${{ needs.route.outputs.runner }}`.
 # Provider priority:
 # 1. Mac mini [local] runs-on: minirunner-linux
-# 2. GitHub Free [github_free] runs-on: ubuntu-latest monthly cap 80%
-# 3. Blacksmith [label] runs-on: blacksmith-4vcpu-ubuntu-2404
+# 2. GitHub Actions [github_free] runs-on: ubuntu-latest
 jobs:
   route:
     name: route
@@ -44,12 +43,9 @@ jobs:
               updated = int(state.get("updated_at") or 0)
               age = time.time() - updated
               free_slots = int(state.get("free_slots") or 0)
-              mac = state.get("mac_label") or mac_default
-              overflow = state.get("overflow_label") or fallback
-              if raw and age <= timeout and free_slots > 0:
+              mac = state.get("mac_label")
+              if raw and 0 <= age <= timeout and free_slots > 0 and mac == mac_default:
                   runner = mac
-              elif raw and isinstance(state, dict) and "overflow_label" in state:
-                  runner = overflow
               else:
                   runner = fallback
           except Exception:

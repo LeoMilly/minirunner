@@ -24,12 +24,7 @@ pub fn collect_environment(root: PathBuf) -> EnvironmentReport {
     let colima = resolve_tool("colima");
     let docker_version = command_line(&docker, &["--version"]);
     let docker_installed = docker_version.is_some() || command_succeeds(&docker, &["--version"]);
-    let docker_running = command_succeeds(&docker, &["info"]);
-    let orbstack_installed = std::path::Path::new("/Applications/OrbStack.app").exists()
-        || command_succeeds("orb", &["version"]);
-    let context = command_line(&docker, &["context", "show"]);
-    let orbstack_running =
-        command_succeeds("orbctl", &["status"]) || context.as_deref() == Some("orbstack");
+    let docker_running = command_succeeds(&docker, &["--context", "desktop-linux", "info"]);
     let colima_installed = command_succeeds(&colima, &["version"]);
     let colima_running = command_succeeds(&colima, &["status"]);
     let docker_detail = if docker_running {
@@ -39,13 +34,6 @@ pub fn collect_environment(root: PathBuf) -> EnvironmentReport {
         }
     } else if docker_installed {
         "Docker is installed but not running".into()
-    } else {
-        String::new()
-    };
-    let orbstack_detail = if orbstack_running {
-        "OrbStack is running".into()
-    } else if orbstack_installed {
-        "OrbStack is installed but not running".into()
     } else {
         String::new()
     };
@@ -66,9 +54,6 @@ pub fn collect_environment(root: PathBuf) -> EnvironmentReport {
         docker_installed,
         docker_running,
         docker_detail,
-        orbstack_installed,
-        orbstack_running,
-        orbstack_detail,
         colima_installed,
         colima_running,
         colima_detail,
@@ -82,7 +67,9 @@ pub fn install_colima(root: PathBuf) -> Result<ColimaSetupResult, String> {
     let mut log = String::new();
     let brew = resolve_tool("brew");
     if !command_succeeds(&brew, &["--version"]) {
-        return Err("Homebrew is not installed. Install Homebrew, then install Colima again.".into());
+        return Err(
+            "Homebrew is not installed. Install Homebrew, then install Colima again.".into(),
+        );
     }
     let colima = resolve_tool("colima");
     let docker = resolve_tool("docker");
@@ -132,13 +119,9 @@ pub fn install_colima(root: PathBuf) -> Result<ColimaSetupResult, String> {
             });
         }
     }
-    let docker = resolve_tool("docker");
-    let _ = run_logged(&docker, &["context", "use", "colima"], &mut log);
     let environment = collect_environment(root);
-    let ok = environment
-        .cards
-        .iter()
-        .any(|card| card.id == "colima" && card.health == "ok");
+    let ok = command_succeeds(&colima, &["status"])
+        && command_succeeds(&resolve_tool("docker"), &["--context", "colima", "info"]);
     Ok(ColimaSetupResult {
         ok,
         detail: if ok {

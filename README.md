@@ -1,89 +1,63 @@
-<p align="center"><img src="src-tauri/icons/128x128.png" width="80" alt=""></p>
+<p align="center"><img src="resources/icons/128x128.png" width="80" alt=""></p>
 <h1 align="center">MiniRunner</h1>
-<p align="center"><strong>Run private GitHub Actions jobs on your Mac.</strong><br>
-Use a local runner when a slot is free. Send the next build to another runner when the Mac is busy.</p>
-<p align="center"><a href="README.ko.md">한국어</a> · <a href="#quick-start">Quick start</a> · <a href="examples/ci-workflow.yml">Example workflow</a> · <a href="docs/operations.md">Operations</a></p>
+<p align="center"><strong>Run private GitHub Actions jobs on your Apple silicon Mac.</strong><br>
+A native Rune dashboard, a Rust supervisor and Linux runners on Colima.</p>
+<p align="center"><a href="README.ko.md">한국어</a> · <a href="#quick-start">Quick start</a> · <a href="examples/ci-workflow.yml">Workflow</a> · <a href="docs/operations.md">Operations</a></p>
 
-![Overview showing CPU, memory and disk history, one active job and one available slot](docs/screenshots/en/overview.png)
+![Rune Overview with one active worker, one available slot and a limit of two](docs/screenshots/overview.png)
 
-**Reading the dashboard** · Two workers are online. One is building and the other can take a job. The graphs show recent resource use. The colored bar counts today's jobs by provider.
+**Can this Mac take another build?** Yes. One worker is busy and the second is online and idle. The next routed job can use `minirunner-linux`. If both slots are occupied, the workflow selects `ubuntu-latest`.
 
-*These are captures of the Tauri dashboard in Preview mode. The repository, jobs, usage and billing figures are examples.*
-
-## How a build finds a runner
-
-1. MiniRunner starts an ephemeral runner and waits for GitHub to report it **online and idle**. It publishes the number of free slots and runner labels to the Actions variable `MINIRUNNER_STATE`.
-2. A small `route` job runs on `ubuntu-latest`. It chooses the Mac when the state is fresh and a slot is free. Otherwise it selects the overflow label or the workflow fallback.
-3. The runner takes one job. After the runner exits, MiniRunner removes its workspace and replenishes the idle pool. Repository caches can survive the build.
+*All seven screenshots come from the app's Rune views rendered with sample data. No live credentials or private build logs are shown.*
 
 ## Quick start
 
-Use an Apple silicon Mac running macOS 12 or later and a **trusted private repository**. For Linux jobs, start Colima, Docker Desktop or OrbStack. To run the pictured dashboard from source, install Rust, Node.js and the Xcode command line tools, then run these commands in the repository root.
+Install Rust and the Xcode command line tools on an Apple silicon Mac. From the repository root, run the following command to open the menu bar app.
 
 ```sh
-npm ci
-npm run tauri dev
+cargo run --locked --release
 ```
 
-The [release workflow](.github/workflows/release-macos.yml) also builds an Apple silicon DMG. The [Rune dashboard and CLI](docs/operations.md#build) use a separate supervisor and have a different interface.
+For a drag-and-drop installer, run [the packaging script](scripts/package-macos.sh) or download the `MiniRunner-dmg` artifact from a successful [Release workflow](.github/workflows/release-macos.yml). See [build and signing](docs/operations.md#build).
 
-### 1 · Check the Mac and connect GitHub
+### 1 · Choose the runtime
 
-In **Environment**, check disk space and confirm that your chosen runtime is running. The example shows Colima before installation. Use **Install and start Colima** if you need it.
+**Colima** is the default. With Homebrew installed, choose **Install and start Colima** to set up the Linux VM. If you already use Docker Desktop, start it and select **Docker Desktop** instead. MiniRunner passes the selected context to each Docker command.
 
-<details>
-<summary>View the environment checks</summary>
+![Setup with Colima selected and Docker Desktop available](docs/screenshots/setup.png)
 
-![Setup wizard checking macOS, RAM, disk and Linux runtimes](docs/screenshots/en/setup.png)
+### 2 · Connect GitHub and set limits
 
-</details>
+| Private repository | Worker budget |
+| --- | --- |
+| [![GitHub setup with an empty token field](docs/screenshots/github.png)](docs/screenshots/github.png) | [![Two worker slots at six gigabytes each](docs/screenshots/limits.png)](docs/screenshots/limits.png) |
+| Enter `owner/repository` and a GitHub personal access token. MiniRunner stores it in the macOS Keychain. Use only repositories whose workflows and contributors you trust. | The example allows two 6 GB containers. Start with one 4 GB slot on a smaller Mac. Choose **Finish setup** and wait for **Free slots** to reach one. |
 
-| Connect a private repository | Set the worker budget |
-| :--- | :--- |
-| [![Repository scope and GitHub connection options](docs/screenshots/en/connect.png)](docs/screenshots/en/connect.png) | [![Two slots with a 4 GB memory limit per container](docs/screenshots/en/limits.png)](docs/screenshots/en/limits.png) |
-| Choose **Repository**, enter `owner/repo`, then select **Connect GitHub**. Install the app on the target repository and use **Test connection**. | Choose the Linux runtime you started. The example allows two 4 GB containers. On a smaller Mac, start with **Light** for one 4 GB slot. |
+For a repository token, grant **Administration** and **Variables** read/write access and **Actions** read access on the selected private repository. [Organization setup and configuration](docs/operations.md#configure)
 
-### 2 · Add routing to the workflow
+### 3 · Route the first build
 
-On **Workflow**, choose **Copy YAML**, then finish setup. For a new workflow, save the [complete example](examples/ci-workflow.yml) as `.github/workflows/ci.yml` in your private repository. For an existing workflow, merge the `route` job under the existing `jobs` key. Add these fields to each job you want to route.
+Open **Router → Copy workflow YAML**. For a new workflow, save the [complete example](examples/ci-workflow.yml) as `.github/workflows/ci.yml` in your private repository. For an existing workflow, merge the `route` job under `jobs` and add the following fields to each routed job.
 
 ```yaml
-jobs:
-  # Keep the route job from the example here.
-  build:
-    needs: route
-    runs-on: ${{ needs.route.outputs.runner }}
-    steps:
-      - run: echo "Running on $RUNNER_NAME"
+needs: route
+runs-on: ${{ needs.route.outputs.runner }}
 ```
 
-<details>
-<summary>View the YAML and auto-restart controls</summary>
+![Router showing the state variable, local and hosted labels and Copy workflow YAML](docs/screenshots/router.png)
 
-![Workflow step with Copy YAML, auto-restart and the button to finish setup](docs/screenshots/en/yaml.png)
+The `route` job runs on GitHub and reads `MINIRUNNER_STATE`. It selects the Mac only when the local label matches, the state is fresh and a slot is free. The default timeout is five minutes. A slot is not reserved until GitHub assigns the job.
 
-</details>
+> **Upgrading?** Replace older route jobs with the current example to remove old provider labels. GitHub-hosted routing and fallback jobs can consume included minutes or incur charges. MiniRunner does not enforce a spending cap.
 
-### 3 · Verify the first build
+## Watch a job finish
 
-Wait for **Overview → Free slots** to reach at least one. Click **Sync Now**, then push to `main` in the private repository. In GitHub Actions, open the build log and compare `RUNNER_NAME` with the worker ID. In the example below, `w1` is running `next-build` and `w2` is idle.
+Push to `main` and compare `RUNNER_NAME` in the example build log with **Workers**. Here `w1` is running `next-build` and `w2` is idle. Choose **Pause** to stop offering new slots while active jobs finish. **Resume** restores the idle pool.
 
-![Workers showing the active build, idle runner and memory limits](docs/screenshots/en/workers.png)
+![Workers showing the build and an idle runner](docs/screenshots/workers.png)
 
-**Try pausing during a build.** MiniRunner publishes zero free slots and lets the current job finish. Select **Resume** when you want the Mac to accept work again.
+Each ephemeral runner handles one job. After it exits, MiniRunner removes its workspace. **Cache** shows reusable entries and locks. Cleanup skips paths that a worker is using.
 
-## Where the next job goes
+![Cache sizes and active locks](docs/screenshots/cache.png)
 
-![Router showing the local Mac, GitHub-hosted runner and an optional external provider](docs/screenshots/en/router.png)
-
-**Router** lists providers in priority order. Here the first overflow label is `ubuntu-latest`. When billing data is available and the configured threshold is reached, the next provider can take over. Only add labels you can actually run. Repository mode does not fetch organization billing.
-
-> Routing uses a snapshot. Concurrent workflows can choose the same slot. Once GitHub queues a job for a label, a later change to the variable will not move that job.
-
-## What remains after a build
-
-![Cache usage by package manager, locked entries and cleanup limits](docs/screenshots/en/cache.png)
-
-**Cache** shows which tools use the most space. In this example, pnpm is locked while a worker uses it. Cleanup skips locked entries and removes older eligible entries first. Repository caches are separated by repository and OS. Organization workers use disposable caches.
-
-[Configuration, CLI commands and integration tests →](docs/operations.md) · [MIT license](LICENSE)
+Closing the dashboard leaves the supervisor running. Use `minirunner stop` to drain and shut it down. [CLI, runtime settings and tests →](docs/operations.md) · [MIT](LICENSE)

@@ -1,23 +1,24 @@
 use std::sync::{Arc, Mutex};
 
-use minirunner_core::config::{Config, Scope};
+use minirunner_core::config::{Config, LinuxRuntime, Scope};
 use minirunner_core::connect::EnvironmentReport;
 use minirunner_core::engine::Snapshot;
 use minirunner_core::secrets::ACCOUNT_PAT;
 use minirunner_host::{collect_environment, install_colima, Host};
 use rune::tok::{self, radius, space, type_};
 use rune::{
-    col, row, text, text_input, App, AppHandle, Cx, El, TextEdit, Tray, TrayEvent, TrayIcon,
-    TrayItem, TraySpec, Tx,
+    col, row, text, text_input, App, AppHandle, Cx, El, TextEdit, TextStyle, Tray, TrayEvent,
+    TrayIcon, TrayItem, TraySpec, Tx,
 };
 
 struct Ui {
-    host: Arc<Host>,
+    host: std::sync::LazyLock<Arc<Host>>,
     snapshot: Option<Snapshot>,
     environment: Option<EnvironmentReport>,
     tab: Tab,
     wizard: bool,
     step: u8,
+    runtime: LinuxRuntime,
     target: TextEdit,
     pat: TextEdit,
     slots: TextEdit,
@@ -38,17 +39,20 @@ enum Tab {
 
 fn init_placeholder() -> Ui {
     Ui {
-        host: Host::open().unwrap_or_else(|err| {
-            eprintln!("{err}");
-            std::process::exit(1);
+        host: std::sync::LazyLock::new(|| {
+            Host::open().unwrap_or_else(|err| {
+                eprintln!("{err}");
+                std::process::exit(1);
+            })
         }),
         snapshot: None,
         environment: None,
         tab: Tab::Overview,
         wizard: true,
         step: 1,
+        runtime: LinuxRuntime::Colima,
         target: TextEdit::new(""),
-        pat: TextEdit::new(""),
+        pat: TextEdit::new("").secure(),
         slots: TextEdit::new("2"),
         memory: TextEdit::new("6"),
         message: String::new(),
@@ -59,15 +63,6 @@ fn init_placeholder() -> Ui {
 }
 
 pub fn run() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let _guard = runtime.enter();
-    std::thread::spawn(move || {
-        runtime.block_on(std::future::pending::<()>());
-    });
-
     let app = App::new(rune::AppSpec::<Ui> {
         ..rune::AppSpec::new("MiniRunner", (980.0, 700.0), init_placeholder, view)
     })
@@ -176,12 +171,17 @@ fn ticker_title(handle: &AppHandle<Ui>) -> String {
 
 fn refresh(ui: &mut Ui) {
     if let Ok(snapshot) = ui.host.snapshot() {
-        if ui.target.text.is_empty() {
-            ui.target = TextEdit::new(snapshot.config.github.target.clone());
+        if ui.snapshot.is_none() {
+            ui.runtime = snapshot.config.runners.linux_runtime;
+            if snapshot.config.github.target != "your-org-or-repo" {
+                ui.target = TextEdit::new(snapshot.config.github.target.clone());
+            }
             ui.slots = TextEdit::new(snapshot.config.runners.max_concurrent.to_string());
             ui.memory = TextEdit::new(snapshot.config.runners.container_memory_gb.to_string());
         }
-        ui.wizard = !snapshot.config.onboarding_completed;
+        if ui.snapshot.is_none() {
+            ui.wizard = !snapshot.config.onboarding_completed;
+        }
         ui.snapshot = Some(snapshot);
     }
     if ui.environment.is_none() {
@@ -209,7 +209,20 @@ fn wizard(s: &Ui, t: tok::Theme) -> El {
         .px(space::S6)
         .py(space::S6)
         .gap(space::S3)
-        .child(text("MiniRunner setup").font(type_::TITLE).color(t.text))
+        .child(
+            text("MINIRUNNER    /    SETUP")
+                .font(type_::TITLE)
+                .color(tok::accent(0, true)),
+        )
+        .child(
+            text(match s.step {
+                1 => "Choose a Linux runtime",
+                2 => "Connect a private repository",
+                _ => "Set your worker budget",
+            })
+            .font(TextStyle::new(27., 650.))
+            .color(t.text),
+        )
         .child(
             text(format!("Step {} of 3", s.step))
                 .font(type_::LABEL)
@@ -217,14 +230,10 @@ fn wizard(s: &Ui, t: tok::Theme) -> El {
         );
     match s.step {
         1 => {
-            page = page.child(
-                text(
-                    "Linux workers use Colima on this Mac. The VM size follows this machine's RAM.",
-                )
-                .font(type_::BODY)
-                .color(t.text)
-                .wrap(),
-            );
+            page=page.child(row().gap(10.)
+                .child(button("colima",if s.runtime==LinuxRuntime::Colima{"●   Colima"}else{"Colima"},t,|ui,_|ui.runtime=LinuxRuntime::Colima))
+                .child(button("docker",if s.runtime==LinuxRuntime::Docker{"●   Docker Desktop"}else{"Docker Desktop"},t,|ui,_|ui.runtime=LinuxRuntime::Docker)))
+                .child(text(if s.runtime==LinuxRuntime::Colima {"Colima uses a local Linux VM sized for this Mac."}else{"Open Docker Desktop before continuing. MiniRunner uses the desktop-linux context."}).font(type_::BODY).color(t.text_secondary));
             if let Some(report) = &s.environment {
                 for card in &report.cards {
                     page = page.child(
@@ -237,31 +246,40 @@ fn wizard(s: &Ui, t: tok::Theme) -> El {
                     );
                 }
             }
-            page = page.child(button(
-                "install-colima",
-                if s.busy {
-                    "Installing…"
-                } else {
-                    "Install and start Colima"
-                },
-                t,
-                |ui, _| {
-                    start_colima(ui);
-                },
-            ));
+            if s.runtime == LinuxRuntime::Colima {
+                page = page.child(button(
+                    "install-colima",
+                    if s.busy {
+                        "Installing…"
+                    } else {
+                        "Install and start Colima"
+                    },
+                    t,
+                    |ui, _| {
+                        start_colima(ui);
+                    },
+                ));
+            }
             if !s.colima_log.is_empty() {
                 page = page.child(
-                    text(s.colima_log.clone())
-                        .font(type_::LABEL)
-                        .color(t.text)
-                        .wrap(),
+                    text(
+                        s.colima_log
+                            .lines()
+                            .rev()
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    )
+                    .font(type_::LABEL)
+                    .color(t.text)
+                    .wrap(),
                 );
             }
         }
         2 => {
             page = page
                 .child(
-                    text("Private GitHub target")
+                    text("GitHub target  ·  owner/repository or organization")
                         .font(type_::LABEL)
                         .color(t.text),
                 )
@@ -283,6 +301,11 @@ fn wizard(s: &Ui, t: tok::Theme) -> El {
                         .color(t.text),
                 )
                 .child(field("memory", &s.memory, t, |ui| &mut ui.memory))
+                .child(
+                    text("Reserve enough memory for macOS and other apps.")
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                )
                 .child(button("finish", "Finish setup", t, |ui, _| {
                     finish_setup(ui)
                 }));
@@ -296,104 +319,151 @@ fn wizard(s: &Ui, t: tok::Theme) -> El {
                 .wrap(),
         );
     }
-    page.child(
-        row()
-            .gap(space::S2)
-            .child(button("back", "Back", t, |ui, _| {
-                ui.step = ui.step.saturating_sub(1).max(1);
-            }))
-            .child(button("next", "Next", t, |ui, _| {
-                if ui.step < 3 {
-                    ui.step += 1;
-                }
-            })),
-    )
+    let mut actions = row().gap(space::S2);
+    if s.step > 1 {
+        actions = actions.child(button("back", "Back", t, |ui, _| {
+            ui.step -= 1;
+            ui.message.clear();
+        }));
+    }
+    if s.step < 3 {
+        actions = actions.child(button("next", "Next", t, |ui, _| {
+            ui.step += 1;
+            ui.message.clear();
+        }));
+    }
+    page.child(actions)
 }
 
 fn dashboard(s: &Ui, t: tok::Theme) -> El {
-    let snapshot = s.snapshot.as_ref();
-    let header = snapshot
-        .map(|snap| {
-            format!(
-                "{} / {} workers · free {}",
-                snap.active_slots + snap.idle_slots,
-                snap.max_concurrent,
-                snap.free_slots
-            )
-        })
-        .unwrap_or_else(|| "Loading".into());
+    let title = match s.tab {
+        Tab::Overview => "Overview",
+        Tab::Workers => "Workers",
+        Tab::Cache => "Cache",
+        Tab::Router => "Router",
+    };
     let mut main = col()
-        .grow(1.0)
-        .min_h(0.0)
-        .px(space::S6)
-        .py(space::S3)
-        .gap(space::S3);
-    main = main.child(text(header).font(type_::TITLE).color(t.text));
-    if let Some(snap) = snapshot {
+        .grow(1.)
+        .min_w(0.)
+        .px(28.)
+        .py(26.)
+        .gap(16.)
+        .child(text(title).font(TextStyle::new(27., 650.)).color(t.text));
+    if let Some(snap) = &s.snapshot {
+        let active = snap.active_slots;
+        let runtime = match snap.config.runners.linux_runtime {
+            LinuxRuntime::Colima => "Colima",
+            LinuxRuntime::Docker => "Docker Desktop",
+        };
+        main = main.child(
+            text(format!(
+                "{}    /    {}    /    {}",
+                snap.config.github.target,
+                runtime,
+                if snap.paused { "Paused" } else { "Monitoring" }
+            ))
+            .font(type_::BODY)
+            .color(t.text_secondary),
+        );
         match s.tab {
             Tab::Overview => {
                 main = main
-                    .child(metric("CPU", format!("{:.0}%", snap.cpu_percent), t))
-                    .child(metric(
-                        "Memory",
-                        format!("{:.0}% · {}", snap.mem_used_percent, snap.mem_pressure),
-                        t,
-                    ))
-                    .child(metric(
-                        "Disk",
-                        format!("{:.1} GB free", snap.disk_free_gb),
-                        t,
-                    ))
-                    .child(metric("Overflow", snap.overflow_label.clone(), t))
-                    .child(metric(
-                        "Actions minutes this month",
-                        snap.billing_used_minutes
-                            .map(|m| format!("{m:.1}"))
-                            .unwrap_or_else(|| "Unavailable".into()),
-                        t,
-                    ))
-                    .child(metric(
-                        "Actions compute · net amount",
-                        snap.billing_net_amount
-                            .map(|v| format!("USD {v:.2}"))
-                            .unwrap_or_else(|| "Unavailable".into()),
+                    .child(
+                        row()
+                            .gap(12.)
+                            .child(metric("Running", active.to_string(), t))
+                            .child(metric("Free slots", snap.free_slots.to_string(), t))
+                            .child(metric("Worker limit", snap.max_concurrent.to_string(), t)),
+                    )
+                    .child(
+                        text("This Mac")
+                            .font(TextStyle::new(17., 600.))
+                            .color(t.text),
+                    )
+                    .child(
+                        row()
+                            .gap(12.)
+                            .child(metric("CPU", format!("{:.0}%", snap.cpu_percent), t))
+                            .child(metric(
+                                "Memory",
+                                format!("{:.0}%", snap.mem_used_percent),
+                                t,
+                            ))
+                            .child(metric(
+                                "Disk free",
+                                format!("{:.1} GB", snap.disk_free_gb),
+                                t,
+                            )),
+                    )
+                    .child(
+                        text("Job routing")
+                            .font(TextStyle::new(17., 600.))
+                            .color(t.text),
+                    )
+                    .child(line("Local runner", &snap.mac_label, t))
+                    .child(line("GitHub Actions", &snap.overflow_label, t));
+                if let Some(minutes) = snap.billing_used_minutes {
+                    main = main.child(line(
+                        "Monthly Actions usage",
+                        &format!("{minutes:.0} min"),
                         t,
                     ));
+                }
+                if let Some(amount) = snap.billing_net_amount {
+                    main = main.child(line("Net compute cost", &format!("USD {amount:.2}"), t));
+                }
             }
             Tab::Workers => {
-                for worker in &snap.workers {
+                if snap.workers.is_empty() {
                     main = main.child(
-                        text(format!(
-                            "{} · {} · {} · {}",
-                            worker.id,
-                            worker.os,
-                            worker.status,
-                            worker.job_name.clone().unwrap_or_else(|| "—".into())
-                        ))
-                        .font(type_::BODY)
-                        .color(t.text),
+                        text("No workers online. Check the runtime and GitHub connection.")
+                            .font(type_::BODY)
+                            .color(t.text_secondary),
                     );
+                }
+                for w in &snap.workers {
+                    main = main.child(line(
+                        &w.id,
+                        &format!(
+                            "{}    /    {}    /    {}",
+                            w.os,
+                            w.status,
+                            w.job_name.as_deref().unwrap_or("—")
+                        ),
+                        t,
+                    ));
                 }
             }
             Tab::Cache => {
                 main = main.child(
-                    text(format!(
-                        "{} entries · {} bytes",
-                        snap.cache.entries.len(),
-                        snap.cache.total_bytes
-                    ))
-                    .font(type_::BODY)
-                    .color(t.text)
-                    .wrap(),
+                    row()
+                        .gap(12.)
+                        .child(metric(
+                            "Used",
+                            format!("{:.1} GB", snap.cache.total_bytes as f64 / 1073741824.),
+                            t,
+                        ))
+                        .child(metric("Entries", snap.cache.entries.len().to_string(), t)),
                 );
+                for entry in snap.cache.entries.iter().take(6) {
+                    main = main.child(line(
+                        &entry.kind,
+                        &format!(
+                            "{:.1} MB    /    {}",
+                            entry.size_bytes as f64 / 1048576.,
+                            if entry.locked { "Locked" } else { "Available" }
+                        ),
+                        t,
+                    ));
+                }
             }
             Tab::Router => {
-                main = main.child(
-                    text(snap.route_yaml.clone())
-                        .font(type_::LABEL)
-                        .color(t.text)
-                        .wrap(),
-                );
+                main=main.child(line("Actions variable",&snap.config.router.state_variable,t))
+                    .child(line("Available on this Mac",&snap.mac_label,t))
+                    .child(line("Busy or offline",&snap.overflow_label,t))
+                    .child(text("Merge the route job into your private workflow, then use these fields on the build job.").font(type_::BODY).color(t.text_secondary).wrap())
+                    .child(text("needs: route\nruns-on: ${{ needs.route.outputs.runner }}").font(TextStyle::new(14.,500.).mono()).color(t.text))
+                    .child(button("copy","Copy workflow YAML",t,|ui,tx|{if let Some(s)=&ui.snapshot {tx.copy(s.route_yaml.clone());}}));
             }
         }
         if let Some(error) = &snap.last_error {
@@ -410,10 +480,14 @@ fn dashboard(s: &Ui, t: tok::Theme) -> El {
                 .w(180.0)
                 .h_full()
                 .px(space::S3)
-                .py(space::S3)
-                .gap(space::S2)
+                .py(28.)
+                .gap(14.)
                 .fill(t.card)
-                .child(text("MiniRunner").font(type_::TITLE).color(t.text))
+                .child(
+                    text("MiniRunner")
+                        .font(TextStyle::new(19., 700.))
+                        .color(t.text),
+                )
                 .child(nav(
                     "overview",
                     "Overview",
@@ -436,20 +510,57 @@ fn dashboard(s: &Ui, t: tok::Theme) -> El {
                     t,
                     Tab::Router,
                 ))
-                .child(button("pause", "Pause or resume", t, |ui, _| {
-                    if let Ok(snapshot) = ui.host.toggle_pause() {
-                        ui.snapshot = Some(snapshot);
-                    }
-                })),
+                .child(button(
+                    "pause",
+                    if s.snapshot.as_ref().is_some_and(|snap| snap.manual_pause) {
+                        "Resume"
+                    } else {
+                        "Pause"
+                    },
+                    t,
+                    |ui, _| {
+                        if let Ok(snapshot) = ui.host.toggle_pause() {
+                            ui.snapshot = Some(snapshot);
+                        }
+                    },
+                )),
         )
         .child(main)
 }
 
 fn metric(label: &str, value: String, t: tok::Theme) -> El {
     col()
-        .gap(2.0)
-        .child(text(label).font(type_::LABEL).color(t.text))
-        .child(text(value).font(type_::BODY).color(t.text))
+        .grow(1.)
+        .flex_basis(0.)
+        .gap(10.)
+        .px(18.)
+        .py(18.)
+        .fill(t.card)
+        .radius(14.)
+        .border(1., t.card_border)
+        .child(
+            text(label)
+                .font(TextStyle::new(13., 500.))
+                .color(t.text_secondary),
+        )
+        .child(text(value).font(TextStyle::new(25., 650.)).color(t.text))
+}
+
+fn line(label: &str, value: &str, t: tok::Theme) -> El {
+    row()
+        .px(16.)
+        .py(14.)
+        .gap(16.)
+        .fill(t.card)
+        .radius(10.)
+        .center_y()
+        .child(
+            text(label)
+                .font(TextStyle::new(13., 500.))
+                .color(t.text_secondary)
+                .grow(1.),
+        )
+        .child(text(value).font(TextStyle::new(13., 600.)).color(t.text))
 }
 
 fn nav(key: &'static str, label: &'static str, active: bool, t: tok::Theme, tab: Tab) -> El {
@@ -461,7 +572,7 @@ fn nav(key: &'static str, label: &'static str, active: bool, t: tok::Theme, tab:
         .px(space::S3)
         .center_y()
         .radius(radius::MD)
-        .fill(if active { t.indicator } else { t.card })
+        .fill(if active { tok::accent(0, true) } else { t.card })
         .on_press(move |ui: &mut Ui, _: &mut Tx| ui.tab = tab)
         .child(text(label).font(type_::LABEL).color(t.text))
 }
@@ -494,7 +605,7 @@ fn field(
 ) -> El {
     row()
         .key(key)
-        .h(32.0)
+        .h(40.0)
         .px(space::S2)
         .radius(radius::MD)
         .fill(t.card)
@@ -502,6 +613,8 @@ fn field(
         .child(
             text_input(edit, type_::BODY)
                 .key(format!("{key}-input"))
+                .label(key)
+                .grow(1.)
                 .color(t.text)
                 .on_edit(access),
         )
@@ -538,11 +651,12 @@ fn start_colima(ui: &mut Ui) {
 }
 
 fn finish_setup(ui: &mut Ui) {
-    let Some(mut snapshot) = ui.snapshot.clone() else {
+    let Some(snapshot) = ui.snapshot.as_ref() else {
         ui.message = "Snapshot is not ready.".into();
         return;
     };
     let mut config: Config = snapshot.config.clone();
+    config.runners.linux_runtime = ui.runtime;
     config.github.scope = if ui.target.text.contains('/') {
         Scope::Repo
     } else {
@@ -550,18 +664,30 @@ fn finish_setup(ui: &mut Ui) {
     };
     config.github.target = ui.target.text.trim().to_string();
     config.github.auth_mode = minirunner_core::config::AuthMode::Pat;
-    if let Ok(slots) = ui.slots.text.trim().parse::<u32>() {
-        config.runners.max_concurrent = slots.max(1);
-        config.runners.max_idle = config
-            .runners
-            .max_idle
-            .min(config.runners.max_concurrent)
-            .max(1);
-    }
-    if let Ok(memory) = ui.memory.text.trim().parse::<u32>() {
-        config.runners.container_memory_gb = memory.max(1);
+    let (Ok(slots), Ok(memory)) = (
+        ui.slots.text.trim().parse::<u32>(),
+        ui.memory.text.trim().parse::<u32>(),
+    ) else {
+        ui.message = "Enter whole numbers for slots and memory.".into();
+        return;
+    };
+    config.runners.max_concurrent = slots;
+    config.runners.max_idle = config.runners.max_idle.min(slots);
+    config.runners.min_idle = config.runners.min_idle.min(slots);
+    config.runners.container_memory_gb = memory;
+    config.runners.node_max_old_space_mb = config
+        .runners
+        .node_max_old_space_mb
+        .min(config.runners.container_memory_gb.saturating_mul(1024));
+    if let Err(error) = config.validate() {
+        ui.message = error.to_string();
+        return;
     }
     let pat = ui.pat.text.trim().to_string();
+    if pat.is_empty() && !snapshot.credentials.pat_configured {
+        ui.message = "Enter a GitHub PAT in step 2.".into();
+        return;
+    }
     if !pat.is_empty() {
         if let Err(err) = ui.host.set_secret(ACCOUNT_PAT, &pat) {
             ui.message = err;
@@ -571,17 +697,17 @@ fn finish_setup(ui: &mut Ui) {
     config.onboarding_completed = true;
     match ui.host.save_config(config) {
         Ok(saved) => {
+            ui.pat = TextEdit::new("").secure();
             ui.snapshot = Some(saved);
             ui.wizard = false;
             ui.message.clear();
         }
         Err(err) => ui.message = err,
     }
-    let _ = &mut snapshot;
 }
 
 fn tray_icon() -> TrayIcon {
-    let png = include_bytes!("../../../src-tauri/icons/32x32.png");
+    let png = include_bytes!("../../../resources/icons/32x32.png");
     TrayIcon::from_png(png)
         .unwrap_or_else(|_| TrayIcon::rgba(1, 1, vec![0, 0, 0, 255]))
         .template(true)
@@ -610,3 +736,6 @@ fn tray_menu(paused: bool) -> Vec<TrayItem> {
         },
     ]
 }
+
+#[cfg(debug_assertions)]
+pub mod preview;

@@ -1,4 +1,4 @@
-//! macOS LaunchAgent plist generation. The Tauri shell writes the file and
+//! macOS LaunchAgent plist generation. The Rust host writes the file and
 //! calls `launchctl`. This module stays free of process execution so Linux CI
 //! can test the XML, path checks, and service target.
 

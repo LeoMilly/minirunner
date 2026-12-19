@@ -9,22 +9,12 @@ on:
 
 jobs:
   test:
-    name: Linux tests and frontend
+    name: Linux core tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - name: Test the Rust core
-        run: cargo test -p minirunner-core
-      - name: Build the dashboard
-        run: |
-          npm ci
-          npm run build
-          npx tsc --noEmit
+      - run: cargo test --locked -p minirunner-core
 
   macos:
     name: Apple Silicon DMG
@@ -35,17 +25,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
+      - run: cargo test --locked --workspace
       - name: Import signing certificate when a secret is present
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
           if [ -z "$APPLE_CERTIFICATE" ]; then
-            echo "APPLE_CERTIFICATE is empty. The DMG will be unsigned."
+            echo "APPLE_CERTIFICATE is empty. Using local ad hoc signing."
             exit 0
           fi
           echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/minirunner.p12"
@@ -57,17 +44,9 @@ jobs:
       - name: Build aarch64 DMG
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: |
-          if [ -z "$APPLE_SIGNING_IDENTITY" ]; then
-            unset APPLE_SIGNING_IDENTITY
-          fi
-          npm ci
-          npm run tauri build -- --target aarch64-apple-darwin --bundles dmg
-      - name: Upload DMG
-        uses: actions/upload-artifact@v4
+        run: scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
         with:
           name: MiniRunner-dmg
-          if-no-files-found: warn
-          path: |
-            target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          path: target/aarch64-apple-darwin/release/MiniRunner-arm64.dmg

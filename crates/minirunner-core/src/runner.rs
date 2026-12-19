@@ -250,6 +250,12 @@ pub fn resolve_tool(name: &str) -> String {
             return path.display().to_string();
         }
     }
+    if name == "docker" {
+        let desktop = "/Applications/Docker.app/Contents/Resources/bin/docker";
+        if Path::new(desktop).is_file() {
+            return desktop.into();
+        }
+    }
     name.to_string()
 }
 
@@ -882,7 +888,7 @@ mod tests {
     fn docker_and_macos_commands_carry_limits_mounts_and_jit() {
         let linux = LinuxLaunch {
             worker_id: "w1".into(),
-            runtime: LinuxRuntime::Orbstack,
+            runtime: LinuxRuntime::Colima,
             image: DEFAULT_RUNNER_IMAGE.into(),
             memory_gb: 6,
             node_max_old_space_mb: 4096,
@@ -897,7 +903,7 @@ mod tests {
         assert!(args.contains(&"--memory".into()));
         assert!(args.contains(&"6g".into()));
         assert!(args.contains(&"NODE_OPTIONS=--max-old-space-size=4096".into()));
-        assert!(args.contains(&"com.minirunner.runtime=orbstack".into()));
+        assert!(args.contains(&"com.minirunner.runtime=colima".into()));
         assert!(args.iter().any(|arg| arg.contains("/cache/pnpm:")));
         assert!(args.contains(&"--jitconfig".into()));
         assert!(!args.iter().any(|arg| arg == "--token"));
@@ -1019,7 +1025,7 @@ GITHUB_JOB=smoke "$ACTIONS_RUNNER_HOOK_JOB_STARTED"
     }
 
     #[test]
-    fn docker_runtime_label_differs_from_orbstack() {
+    fn docker_runtime_label_differs_from_colima() {
         let mut linux = LinuxLaunch {
             worker_id: "w1".into(),
             runtime: LinuxRuntime::Docker,
@@ -1033,7 +1039,7 @@ GITHUB_JOB=smoke "$ACTIONS_RUNNER_HOOK_JOB_STARTED"
             labels: vec![],
         };
         assert!(docker_run_args(&linux).contains(&"com.minirunner.runtime=docker".into()));
-        linux.runtime = LinuxRuntime::Orbstack;
-        assert!(docker_run_args(&linux).contains(&"com.minirunner.runtime=orbstack".into()));
+        linux.runtime = LinuxRuntime::Colima;
+        assert!(docker_run_args(&linux).contains(&"com.minirunner.runtime=colima".into()));
     }
 }

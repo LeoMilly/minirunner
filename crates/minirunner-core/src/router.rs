@@ -1,8 +1,4 @@
-//! `MINIRUNNER_STATE` publisher and the 3-tier overflow selector.
-//!
-//! Tier 1 is the local Mac label (`free_slots` in the payload).
-//! Tier 2 is the `github_free` provider while monthly usage stays under its cap.
-//! Tier 3 is the next `label` provider (Blacksmith, Depot, WarpBuild, …). No provider API key is required.
+//! Publish availability and fall back to GitHub Actions.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -139,40 +135,21 @@ impl PublishPlanner {
     }
 }
 
-/// Walk `[[providers]]` in priority order, skipping the local machine.
-/// `github_free` is eligible while usage is under its cap, or when usage cannot be measured.
-/// The next `label` provider is used once the free-minute cap is crossed.
-pub fn select_overflow(providers: &[Provider], billing: &BillingUsage) -> OverflowSelection {
-    for provider in providers {
-        match provider.kind {
-            ProviderKind::Local => continue,
-            ProviderKind::GithubFree => {
-                let cap = provider.monthly_cap_percent.unwrap_or(80) as f64;
-                let eligible = match billing {
-                    BillingUsage::Available { percent, .. } => *percent < cap,
-                    BillingUsage::Unavailable { .. } => true,
-                };
-                if eligible {
-                    return OverflowSelection {
-                        label: provider.label.clone(),
-                        provider_name: provider.name.clone(),
-                        kind: provider.kind.as_str().into(),
-                    };
-                }
-            }
-            ProviderKind::Label => {
-                return OverflowSelection {
-                    label: provider.label.clone(),
-                    provider_name: provider.name.clone(),
-                    kind: provider.kind.as_str().into(),
-                };
-            }
-        }
+pub fn select_overflow(providers: &[Provider], _billing: &BillingUsage) -> OverflowSelection {
+    if let Some(p) = providers
+        .iter()
+        .find(|p| p.kind == ProviderKind::GithubFree)
+    {
+        return OverflowSelection {
+            label: p.label.clone(),
+            provider_name: p.name.clone(),
+            kind: p.kind.as_str().into(),
+        };
     }
     OverflowSelection {
         label: "ubuntu-latest".into(),
-        provider_name: "fallback".into(),
-        kind: "fallback".into(),
+        provider_name: "GitHub Actions".into(),
+        kind: "github_free".into(),
     }
 }
 
@@ -183,7 +160,7 @@ pub fn decide_route(raw_json: Option<&str>, now: u64, offline_timeout_sec: u64) 
     let Ok(state) = serde_json::from_str::<RouterPayload>(raw) else {
         return RouteTarget::Fallback;
     };
-    if now.saturating_sub(state.updated_at) > offline_timeout_sec {
+    if state.updated_at > now || now.saturating_sub(state.updated_at) > offline_timeout_sec {
         return RouteTarget::Overflow;
     }
     if state.free_slots > 0 {
@@ -289,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn three_tier_selection_respects_order_and_cap() {
+    fn fallback_stays_on_github_at_any_usage() {
         let providers = Config::default().providers;
         let under = BillingUsage::Available {
             net_amount: None,
@@ -307,7 +284,7 @@ mod tests {
         };
         assert_eq!(
             select_overflow(&providers, &exact_cap).label,
-            "blacksmith-4vcpu-ubuntu-2404"
+            "ubuntu-latest"
         );
 
         let over = BillingUsage::Available {
@@ -317,20 +294,13 @@ mod tests {
             percent: 95.0,
         };
         let selected = select_overflow(&providers, &over);
-        assert_eq!(selected.kind, "label");
-        assert_eq!(selected.provider_name, "Blacksmith");
+        assert_eq!(selected.kind, "github_free");
+        assert_eq!(selected.provider_name, "GitHub Actions");
 
         let unknown = BillingUsage::Unavailable {
             reason: "endpoint unavailable".into(),
         };
         assert_eq!(select_overflow(&providers, &unknown).label, "ubuntu-latest");
-
-        let mut reversed = providers.clone();
-        reversed.swap(1, 2);
-        assert_eq!(
-            select_overflow(&reversed, &under).label,
-            "blacksmith-4vcpu-ubuntu-2404"
-        );
     }
 
     #[test]
@@ -351,7 +321,7 @@ mod tests {
         );
         planner.mark_published(changed.clone(), 1_020);
 
-        let overflow = payload(0, "blacksmith-4vcpu-ubuntu-2404", 1_030);
+        let overflow = payload(0, "ubuntu-24.04", 1_030);
         assert_eq!(
             planner.plan(&overflow, 1_030, false, false),
             Some(PublishReason::Change)
@@ -389,7 +359,7 @@ mod tests {
             decide_route(Some(&fresh), 1_301, 300),
             RouteTarget::Overflow
         );
-        let empty_slots = payload(0, "blacksmith-4vcpu-ubuntu-2404", 1_300).to_json();
+        let empty_slots = payload(0, "ubuntu-latest", 1_300).to_json();
         assert_eq!(
             decide_route(Some(&empty_slots), 1_300, 300),
             RouteTarget::Overflow
@@ -429,10 +399,10 @@ mod tests {
         assert_eq!(publisher.history().len(), 2);
 
         let again = publisher
-            .push_offline("minirunner-linux", "blacksmith-4vcpu-ubuntu-2404", 1_020)
+            .push_offline("minirunner-linux", "ubuntu-latest", 1_020)
             .await
             .unwrap();
         assert_eq!(again.free_slots, 0);
-        assert_eq!(again.overflow_label, "blacksmith-4vcpu-ubuntu-2404");
+        assert_eq!(again.overflow_label, "ubuntu-latest");
     }
 }

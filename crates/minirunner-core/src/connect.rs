@@ -1,5 +1,5 @@
 //! Pure checks for the GitHub connection test and the first-run environment
-//! screen. The Tauri shell collects HTTP status codes and host facts. These
+//! screen. The Rust host collects HTTP status codes and host facts. These
 //! functions decide what the dashboard should show.
 
 use serde::{Deserialize, Serialize};
@@ -68,9 +68,6 @@ pub struct EnvironmentProbe {
     pub docker_installed: bool,
     pub docker_running: bool,
     pub docker_detail: String,
-    pub orbstack_installed: bool,
-    pub orbstack_running: bool,
-    pub orbstack_detail: String,
     pub colima_installed: bool,
     pub colima_running: bool,
     pub colima_detail: String,
@@ -227,7 +224,7 @@ pub fn colima_vm_size(ram_gb: f64, available_gb: f64) -> (u32, u32) {
 
 pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
     let mut tips = Vec::new();
-    let runtime_ready = probe.colima_running || probe.docker_running || probe.orbstack_running;
+    let runtime_ready = probe.colima_running || probe.docker_running;
     let os_health = if probe.os_name == "macos" {
         "ok"
     } else {
@@ -253,9 +250,7 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
         tips.push("RAM is under 8 GB. Use one small worker.".into());
         ("bad", ram_detail)
     } else if probe.available_ram_gb < 4.0 || probe.ram_gb < 16.0 {
-        tips.push(
-            "Worker memory is limited by available RAM, after the OS and other apps.".into(),
-        );
+        tips.push("Worker memory is limited by available RAM, after the OS and other apps.".into());
         ("warn", ram_detail)
     } else {
         ("ok", ram_detail)
@@ -308,23 +303,15 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
         &probe.docker_detail,
         runtime_ready,
     );
-    let orbstack = runtime_card(
-        "orbstack",
-        "OrbStack",
-        probe.orbstack_installed,
-        probe.orbstack_running,
-        &probe.orbstack_detail,
-        runtime_ready,
-    );
     if !runtime_ready {
-        if !probe.colima_installed && !probe.docker_installed && !probe.orbstack_installed {
+        if !probe.colima_installed && !probe.docker_installed {
             tips.push(
-                "Install Colima, start it, then check again. Linux workers need Colima, Docker Desktop, or OrbStack."
+                "Install Colima, start it, then check again. Linux workers need Colima or Docker Desktop."
                     .into(),
             );
         } else {
             tips.push(
-                "Start Colima, Docker Desktop, or OrbStack, then check again. The daemon is installed but not running."
+                "Start Colima or Docker Desktop, then check again. The daemon is installed but not running."
                     .into(),
             );
         }
@@ -357,7 +344,6 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
             },
             colima,
             docker,
-            orbstack,
         ],
         tips,
     }
@@ -522,9 +508,6 @@ mod tests {
             docker_installed: true,
             docker_running: true,
             docker_detail: "Docker 27.3 is running".into(),
-            orbstack_installed: false,
-            orbstack_running: false,
-            orbstack_detail: String::new(),
             colima_installed: false,
             colima_running: false,
             colima_detail: String::new(),
@@ -534,10 +517,7 @@ mod tests {
             .iter()
             .any(|card| card.id == "docker" && card.health == "ok"));
         assert!(ready.tips.is_empty());
-        assert!(ready
-            .cards
-            .iter()
-            .any(|card| card.id == "orbstack" && card.health == "ok"));
+
         assert!(ready
             .cards
             .iter()
@@ -553,9 +533,6 @@ mod tests {
             docker_installed: true,
             docker_running: false,
             docker_detail: String::new(),
-            orbstack_installed: false,
-            orbstack_running: false,
-            orbstack_detail: String::new(),
             colima_installed: false,
             colima_running: false,
             colima_detail: String::new(),
@@ -579,9 +556,6 @@ mod tests {
             docker_installed: false,
             docker_running: false,
             docker_detail: String::new(),
-            orbstack_installed: false,
-            orbstack_running: false,
-            orbstack_detail: String::new(),
             colima_installed: false,
             colima_running: false,
             colima_detail: String::new(),
@@ -615,11 +589,8 @@ mod tests {
             docker_installed: false,
             docker_running: false,
             docker_detail: String::new(),
-            orbstack_installed: true,
-            orbstack_running: true,
-            orbstack_detail: "OrbStack is running".into(),
-            colima_installed: false,
-            colima_running: false,
+            colima_installed: true,
+            colima_running: true,
             colima_detail: String::new(),
         });
         assert!(tight
@@ -633,6 +604,6 @@ mod tests {
         assert!(tight
             .tips
             .iter()
-            .all(|tip| !tip.contains("Start Colima, Docker Desktop, or OrbStack")));
+            .all(|tip| !tip.contains("Start Colima or Docker Desktop")));
     }
 }

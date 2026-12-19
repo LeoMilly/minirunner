@@ -63,7 +63,6 @@ pub fn classify_label(label: &str, providers: &[Provider]) -> JobBucket {
         return match provider.kind {
             ProviderKind::Local => JobBucket::Local,
             ProviderKind::GithubFree => JobBucket::GithubFree,
-            ProviderKind::Label => JobBucket::External,
         };
     }
     let lower = label.to_ascii_lowercase();
@@ -1055,10 +1054,9 @@ mod tests {
             percent: 90.0,
         });
         let overflow = engine.tick(input(1_040, Sample::healthy(1_040), vec![]));
-        let (payload, _) = overflow.publish.expect("overflow change");
-        assert_eq!(payload.overflow_label, "blacksmith-4vcpu-ubuntu-2404");
-        assert_eq!(payload.free_slots, 0);
-        engine.note_publish_success(payload, 1_040);
+        assert!(overflow.publish.is_none());
+        assert_eq!(overflow.free_slots, 0);
+        assert_eq!(engine.snapshot().overflow_label, "ubuntu-latest");
 
         engine.emergency_drain();
         let drained = engine.tick(input(1_050, Sample::healthy(1_050), vec![]));
@@ -1072,7 +1070,7 @@ mod tests {
 
         let offline = engine.offline_payload(1_060);
         assert_eq!(offline.free_slots, 0);
-        assert_eq!(offline.overflow_label, "blacksmith-4vcpu-ubuntu-2404");
+        assert_eq!(offline.overflow_label, "ubuntu-latest");
         let json = offline.to_json();
         assert!(json.contains("\"free_slots\":0"));
     }
@@ -1229,7 +1227,7 @@ mod tests {
             },
             RemoteJob {
                 id: "2".into(),
-                label: "blacksmith-4vcpu-ubuntu-2404".into(),
+                label: "other-worker".into(),
                 created_unix: 1_704_067_200,
             },
             RemoteJob {

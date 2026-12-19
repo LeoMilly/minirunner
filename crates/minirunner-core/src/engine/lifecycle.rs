@@ -1,4 +1,4 @@
-//! Shared control loop for the native host and Tauri. Never hold the engine
+//! Shared control loop for the Rune and CLI. Never hold the engine
 //! mutex across GitHub requests. Only the owner of the supervisor lock runs it.
 use super::*;
 use crate::github::{GithubApi, GithubClient, HttpTransport, JitRequest};

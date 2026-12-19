@@ -3,8 +3,8 @@ use std::process::Command;
 use minirunner_core::launchd::LaunchAgentStatus;
 #[cfg(target_os = "macos")]
 use minirunner_core::launchd::{
-    current_uid, current_user_plist_path, gui_domain, render_plist, resolve_program, service_target,
-    LABEL,
+    current_uid, current_user_plist_path, gui_domain, render_plist, resolve_program,
+    service_target, LABEL,
 };
 
 pub fn launch_agent_status() -> LaunchAgentStatus {

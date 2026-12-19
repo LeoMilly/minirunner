@@ -1,5 +1,5 @@
 //! GitHub App Manifest flow helpers. The local HTTP callback lives in the
-//! Tauri shell. This module builds the manifest, checks the CSRF state, and
+//! Rust host. This module builds the manifest, checks the CSRF state, and
 //! parses GitHub's conversion and installation payloads.
 
 use std::collections::BTreeMap;
