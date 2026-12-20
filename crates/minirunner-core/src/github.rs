@@ -100,6 +100,25 @@ pub struct RemoteJob {
     pub created_unix: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCounts {
+    pub running: u32,
+    pub queued: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedJobs {
+    pub github: JobCounts,
+    pub blacksmith: JobCounts,
+}
+
+#[derive(Debug)]
+pub struct QueueSample {
+    pub local: usize,
+    /// A partial scan can establish demand, but cannot establish available slots.
+    pub hosted: Option<HostedJobs>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GithubEndpoint {
     pub scope: Scope,
@@ -292,7 +311,7 @@ pub fn parse_billing_usage(body: &str, included_minutes: f64) -> Result<BillingU
     let mut gross = Some(0.0);
     let mut used = 0.0;
     let mut net_amount = Some(0.0);
-    let mut has_minutes = false;
+
     for item in items {
         let product = item
             .get("product")
@@ -306,22 +325,23 @@ pub fn parse_billing_usage(body: &str, included_minutes: f64) -> Result<BillingU
             .get("unitType")
             .and_then(|value| value.as_str())
             .unwrap_or("");
-        if product.is_empty()
-            || product.eq_ignore_ascii_case("actions")
-            || sku.to_ascii_lowercase().contains("action")
-        {
-            gross = gross
-                .zip(item["grossAmount"].as_f64().filter(|v| *v >= 0.0))
-                .map(|(sum, charge)| sum + charge);
+        if product.trim().is_empty() {
+            return Err(GithubError::Parse("missing billing product".into()));
         }
-        let is_actions = product.to_ascii_lowercase().contains("action")
-            || sku.to_ascii_lowercase().contains("action");
-        let is_minutes = unit.to_ascii_lowercase().contains("minute") || unit.is_empty();
-        if is_actions && is_minutes {
-            has_minutes = true;
-            net_amount = net_amount
-                .zip(item["netAmount"].as_f64())
-                .map(|(sum, value)| sum + value);
+        // Sandbox compute and memory draw on the same included amount. Only
+        // Actions minutes belong in the dashboard's minutes counter.
+        let kind = format!("{product} {sku}").to_ascii_lowercase();
+        let actions = kind.contains("action");
+        if !actions && !kind.contains("sandbox") {
+            continue;
+        }
+        gross = gross
+            .zip(item["grossAmount"].as_f64().filter(|v| *v >= 0.0))
+            .map(|(sum, charge)| sum + charge);
+        net_amount = net_amount
+            .zip(item["netAmount"].as_f64().filter(|v| *v >= 0.0))
+            .map(|(sum, value)| sum + value);
+        if actions && (unit.to_ascii_lowercase().contains("minute") || unit.is_empty()) {
             used += item
                 .get("quantity")
                 .or_else(|| item.get("grossQuantity"))
@@ -331,7 +351,7 @@ pub fn parse_billing_usage(body: &str, included_minutes: f64) -> Result<BillingU
     }
     Ok(BillingUsage::Available {
         gross_amount: gross,
-        net_amount: if has_minutes { net_amount } else { None },
+        net_amount,
         used_minutes: used,
         included_minutes,
         percent: used / included_minutes * 100.0,
@@ -460,6 +480,129 @@ impl<T> GithubClient<T> {
 }
 
 impl<T: HttpTransport> GithubClient<T> {
+    pub(crate) fn target(&mut self, name: &str) {
+        self.endpoint.target = name.to_owned();
+    }
+
+    pub async fn queued_jobs(&self, labels: &[String]) -> Result<usize, GithubError> {
+        self.queue_sample(labels).await.map(|sample| sample.local)
+    }
+
+    pub async fn queue_sample(&self, labels: &[String]) -> Result<QueueSample, GithubError> {
+        use std::collections::HashSet;
+        let mut runs = HashSet::new();
+        let mut jobs = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut hosted = HostedJobs::default();
+        let mut complete = true;
+        for status in ["queued", "in_progress"] {
+            let data = self
+                .get(format!(
+                    "{}/actions/runs?status={status}&per_page=100",
+                    self.base()
+                ))
+                .await?;
+            let batch = data["workflow_runs"]
+                .as_array()
+                .ok_or_else(|| GithubError::Parse("workflow_runs missing".into()))?;
+            if data["total_count"]
+                .as_u64()
+                .is_some_and(|n| n > batch.len() as u64)
+            {
+                complete = false;
+            }
+            for run in batch {
+                if let Some(id) = run["id"].as_u64() {
+                    runs.insert(id);
+                } else {
+                    complete = false;
+                }
+            }
+        }
+        // Bound each scan. Rotate through large backlogs across subsequent scans.
+        complete &= runs.len() <= 8;
+        for id in runs.into_iter().take(8) {
+            for page in 1..=3 {
+                let data = self
+                    .get(format!(
+                        "{}/actions/runs/{id}/jobs?per_page=100&page={page}",
+                        self.base()
+                    ))
+                    .await?;
+                let batch = data["jobs"]
+                    .as_array()
+                    .ok_or_else(|| GithubError::Parse("jobs missing".into()))?;
+                for job in batch {
+                    if job["status"] == "completed" {
+                        continue;
+                    }
+                    let (Some(id), Some(required)) = (job["id"].as_u64(), job["labels"].as_array())
+                    else {
+                        complete = false;
+                        continue;
+                    };
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    let has = |label: &str| {
+                        required
+                            .iter()
+                            .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(label)))
+                    };
+                    let counts = if required.iter().any(|v| {
+                        v.as_str()
+                            .is_some_and(|s| s.to_ascii_lowercase().starts_with("blacksmith-"))
+                    }) {
+                        Some(&mut hosted.blacksmith)
+                    } else if !has("self-hosted")
+                        && required.iter().any(|v| {
+                            v.as_str().is_some_and(|s| {
+                                crate::config::HOSTED_LABELS
+                                    .iter()
+                                    .any(|label| s.eq_ignore_ascii_case(label))
+                            })
+                        })
+                    {
+                        Some(&mut hosted.github)
+                    } else {
+                        None
+                    };
+                    if let Some(counts) = counts {
+                        if job["status"] == "in_progress" {
+                            counts.running += 1;
+                        } else {
+                            counts.queued += 1;
+                        }
+                    }
+                    if job["status"] != "queued" || labels.is_empty() {
+                        continue;
+                    }
+                    if required.iter().any(|v| {
+                        v.as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&labels[0]))
+                    }) && required.iter().all(|v| {
+                        v.as_str()
+                            .is_some_and(|s| labels.iter().any(|l| l.eq_ignore_ascii_case(s)))
+                    }) {
+                        if let Some(id) = job["id"].as_u64() {
+                            jobs.insert(id);
+                        }
+                    }
+                }
+                if batch.len() < 100 {
+                    break;
+                }
+                if page == 3 && data["total_count"].as_u64().is_none_or(|n| n > 300) {
+                    complete = false;
+                }
+            }
+        }
+        Ok(QueueSample {
+            local: jobs.len(),
+            hosted: complete.then_some(hosted),
+        })
+    }
+
     fn base(&self) -> String {
         let prefix = match self.endpoint.scope {
             Scope::Org => "orgs",
@@ -488,12 +631,17 @@ impl<T: HttpTransport> GithubClient<T> {
     }
 
     pub async fn private_group(&self) -> Result<u64, GithubError> {
+        self.private_target().await.map(|(group, _)| group)
+    }
+
+    /// Verify the owner at registration, even when a PAT targets a single repo.
+    pub(crate) async fn private_target(&self) -> Result<(u64, bool), GithubError> {
         let base = self.base();
         match self.endpoint.scope {
             Scope::Repo => {
                 let repo = self.get(base).await?;
                 if repo["private"] == true && repo["visibility"] == "private" {
-                    return Ok(1);
+                    return Ok((1, repo["owner"]["type"] == "Organization"));
                 }
             }
             Scope::Org => {
@@ -511,7 +659,7 @@ impl<T: HttpTransport> GithubClient<T> {
                     })
                     .and_then(|g| g["id"].as_u64())
                 {
-                    return Ok(id);
+                    return Ok((id, true));
                 }
             }
         }
@@ -913,6 +1061,29 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_charges_use_shared_credit_without_inflating_actions_minutes() {
+        let usage = r#"{"usageItems":[
+            {"product":"Actions","quantity":5,"grossAmount":0.03,"netAmount":0},
+            {"product":"Cloud Sandbox","quantity":60,"grossAmount":8,"netAmount":0},
+            {"product":"Compute","sku":"Sandbox memory","grossAmount":1,"netAmount":0},
+            {"product":"Packages","grossAmount":2,"netAmount":0}
+        ]}"#;
+        let BillingUsage::Available {
+            gross_amount,
+            used_minutes,
+            net_amount,
+            ..
+        } = parse_billing_usage(usage, 2000.).unwrap()
+        else {
+            panic!("missing usage")
+        };
+        assert_eq!(gross_amount, Some(9.03));
+        assert_eq!(net_amount, Some(0.));
+        assert_eq!(used_minutes, 5.);
+        assert!(parse_billing_usage(r#"{"usageItems":[{"product":" "}]}"#, 2000.).is_err());
+    }
+
+    #[test]
     fn parses_billing_jit_and_jobs() {
         let usage = r#"{"usageItems":[
             {"product":"actions","sku":"Actions Linux","grossQuantity":400,"unitType":"minutes","netAmount":1.25},
@@ -988,13 +1159,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome, UpsertOutcome::Created);
-        let calls = scripted.calls.lock().unwrap();
-        assert_eq!(calls[0].method, "PATCH");
-        assert!(calls[0]
-            .url
-            .ends_with("/actions/variables/MINIRUNNER_STATE"));
-        assert_eq!(calls[1].method, "POST");
-        assert!(calls[1].url.ends_with("/actions/variables"));
+        {
+            let calls = scripted.calls.lock().unwrap();
+            assert_eq!(calls[0].method, "PATCH");
+            assert!(calls[0]
+                .url
+                .ends_with("/actions/variables/MINIRUNNER_STATE"));
+            assert_eq!(calls[1].method, "POST");
+            assert!(calls[1].url.ends_with("/actions/variables"));
+        }
 
         let repo = GithubClient::new(
             Scripted {

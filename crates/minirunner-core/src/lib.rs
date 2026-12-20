@@ -1,6 +1,7 @@
 //! MiniRunner core. This crate has no macOS-only dependencies so
 //! `cargo test` runs on Linux CI and on a Mac.
 
+pub mod app_setup;
 pub mod cache;
 pub mod config;
 pub mod connect;

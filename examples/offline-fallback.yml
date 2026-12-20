@@ -1,0 +1,30 @@
+# Copy route.yml too. Enable Publish state and MINIRUNNER_OFFLINE_FALLBACK=true.
+# Use a read-only MINIRUNNER_BILLING_TOKEN for offline GitHub builds.
+# Keep MINIRUNNER_OFFLINE_BLACKSMITH unset unless paid organization fallback
+# is also enabled in the app. Providers with concurrency limits require live data.
+name: Offline fallback
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  route:
+    if: github.event.repository.private && vars.MINIRUNNER_OFFLINE_FALLBACK == 'true'
+    uses: ./.github/workflows/route.yml
+    secrets:
+      MINIRUNNER_LEDGER_TOKEN: ${{ secrets.MINIRUNNER_LEDGER_TOKEN }}
+      MINIRUNNER_BILLING_TOKEN: ${{ secrets.MINIRUNNER_BILLING_TOKEN }}
+    with:
+      job_count: 1
+  build:
+    needs: route
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.route.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'minirunner-linux' && 360 || 30 }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "Shard ${{ matrix.shard }} on $RUNNER_NAME"

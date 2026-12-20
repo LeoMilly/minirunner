@@ -1,11 +1,13 @@
-use std::path::PathBuf;
+use minirunner_core::config::LinuxRuntime;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use minirunner_core::connect::{
-    assess_environment, colima_vm_size, EnvironmentProbe, EnvironmentReport,
+    assess_environment, colima_vm_size, EnvironmentProbe, EnvironmentReport, Readiness,
+    RuntimeStatus, Runtimes,
 };
 use minirunner_core::monitor::{disk_usage_gb, memory_reading};
-use minirunner_core::runner::resolve_tool;
+use minirunner_core::runner::{docker_args, docker_command, docker_helper_available, resolve_tool};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -20,30 +22,8 @@ pub fn collect_environment(root: PathBuf) -> EnvironmentReport {
     let (os_name, os_version) = host_os();
     let (disk_free_gb, disk_total_gb) = disk_usage_gb(&root).unwrap_or((0.0, 0.0));
     let memory = memory_reading();
-    let docker = resolve_tool("docker");
-    let colima = resolve_tool("colima");
-    let docker_version = command_line(&docker, &["--version"]);
-    let docker_installed = docker_version.is_some() || command_succeeds(&docker, &["--version"]);
-    let docker_running = command_succeeds(&docker, &["--context", "desktop-linux", "info"]);
-    let colima_installed = command_succeeds(&colima, &["version"]);
-    let colima_running = command_succeeds(&colima, &["status"]);
-    let docker_detail = if docker_running {
-        match docker_version {
-            Some(version) => format!("{version} is running"),
-            None => "Docker is running".into(),
-        }
-    } else if docker_installed {
-        "Docker is installed but not running".into()
-    } else {
-        String::new()
-    };
-    let colima_detail = if colima_running {
-        "Colima is running".into()
-    } else if colima_installed {
-        "Colima is installed but not running".into()
-    } else {
-        String::new()
-    };
+    let desktop = desktop_installed();
+    let runtimes = probe_runtimes(desktop, command_succeeds);
     assess_environment(&EnvironmentProbe {
         os_name,
         os_version,
@@ -51,13 +31,158 @@ pub fn collect_environment(root: PathBuf) -> EnvironmentReport {
         available_ram_gb: memory.available_gb,
         disk_free_gb,
         disk_total_gb,
-        docker_installed,
-        docker_running,
-        docker_detail,
-        colima_installed,
-        colima_running,
-        colima_detail,
+        runtimes,
     })
+}
+
+fn application_location(path: &Path) -> bool {
+    path.is_absolute()
+        && !path.components().any(|component| {
+            let part = component.as_os_str().to_string_lossy();
+            matches!(
+                part.as_ref(),
+                ".Trash" | ".Trashes" | "com.docker.install" | ".."
+            ) || part.starts_with(".Trash-")
+        })
+}
+
+pub(crate) fn installed_app(name: &str, executable: &str, query: &str) -> bool {
+    let valid = |bundle: &Path| {
+        // Spotlight can return trashed apps. Reject those paths before any file access.
+        application_location(bundle)
+            && bundle.canonicalize().is_ok_and(|resolved| {
+                application_location(&resolved)
+                    && resolved.join("Contents/Info.plist").is_file()
+                    && resolved.join("Contents/MacOS").join(executable).is_file()
+            })
+    };
+    if valid(&Path::new("/Applications").join(name))
+        || std::env::var_os("HOME")
+            .is_some_and(|home| valid(&PathBuf::from(home).join("Applications").join(name)))
+    {
+        return true;
+    }
+    let mut search = Command::new("mdfind");
+    search.arg(query);
+    read_command(search).is_some_and(|paths| paths.lines().any(|path| valid(Path::new(path))))
+}
+
+fn desktop_installed() -> bool {
+    installed_app(
+        "Docker.app",
+        "com.docker.backend",
+        r#"kMDItemCFBundleIdentifier == "com.docker.docker""#,
+    )
+}
+
+fn probe_runtimes(desktop_installed: bool, check: impl Fn(&str, &[&str]) -> bool) -> Runtimes {
+    let docker = resolve_tool("docker");
+    let colima = resolve_tool("colima");
+    let docker_cli = check(&docker, &["--version"]);
+    let engine = |runtime: LinuxRuntime| {
+        docker_cli
+            && check(
+                &docker,
+                &[
+                    "--context",
+                    runtime.docker_context().unwrap(),
+                    "info",
+                    "--format",
+                    "{{.ServerVersion}}",
+                ],
+            )
+    };
+    let colima_installed = check(&colima, &["version"]);
+    let colima_running = colima_installed && check(&colima, &["status"]);
+    let desktop_reachable = desktop_installed && engine(LinuxRuntime::Docker);
+    let desktop_running =
+        desktop_reachable || (desktop_installed && check("pgrep", &["-x", "com.docker.backend"]));
+    Runtimes {
+        docker_cli,
+        desktop: RuntimeStatus {
+            installed: desktop_installed,
+            running: desktop_running,
+            reachable: desktop_reachable,
+        },
+        colima: RuntimeStatus {
+            installed: colima_installed,
+            running: colima_running,
+            reachable: colima_running && engine(LinuxRuntime::Colima),
+        },
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Container {
+    pub name: String,
+    pub image: String,
+    pub status: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ListError {
+    NonLocal,
+    Unreachable,
+    InvalidOutput,
+}
+
+fn list_args(runtime: LinuxRuntime) -> Vec<String> {
+    docker_args(
+        runtime,
+        &["ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}"],
+    )
+}
+
+pub fn running_containers(runtime: LinuxRuntime) -> Result<Vec<Container>, ListError> {
+    let docker = resolve_tool("docker");
+    list_local(runtime, |args| {
+        let mut command = docker_command(&docker);
+        command.args(args);
+        read_command(command)
+    })
+}
+
+fn list_local(
+    runtime: LinuxRuntime,
+    run: impl Fn(&[String]) -> Option<String>,
+) -> Result<Vec<Container>, ListError> {
+    let context = runtime.docker_context().ok_or(ListError::Unreachable)?;
+    let inspect = [
+        "context",
+        "inspect",
+        context,
+        "--format",
+        "{{.Endpoints.docker.Host}}",
+    ]
+    .map(String::from);
+    let endpoint = run(&inspect).ok_or(ListError::Unreachable)?;
+    if !endpoint.trim().starts_with("unix:///") {
+        return Err(ListError::NonLocal);
+    }
+    let output = run(&list_args(runtime)).ok_or(ListError::Unreachable)?;
+    parse_containers(&output)
+}
+
+fn parse_containers(output: &str) -> Result<Vec<Container>, ListError> {
+    output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let mut field = || {
+                fields
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .ok_or(ListError::InvalidOutput)
+            };
+            Ok(Container {
+                name: field()?,
+                image: field()?,
+                status: field()?,
+            })
+        })
+        .collect()
 }
 
 pub fn install_colima(root: PathBuf) -> Result<ColimaSetupResult, String> {
@@ -76,11 +201,7 @@ pub fn install_colima(root: PathBuf) -> Result<ColimaSetupResult, String> {
     let needs_packages =
         !command_succeeds(&colima, &["version"]) || !command_succeeds(&docker, &["--version"]);
     if needs_packages {
-        let output = run_logged(
-            &brew,
-            &["install", "colima", "docker", "docker-compose"],
-            &mut log,
-        )?;
+        let output = run_logged(&brew, &["install", "colima", "docker"], &mut log)?;
         if !output {
             return Ok(ColimaSetupResult {
                 ok: false,
@@ -100,6 +221,7 @@ pub fn install_colima(root: PathBuf) -> Result<ColimaSetupResult, String> {
             &colima,
             &[
                 "start",
+                "--activate=false",
                 "--vm-type",
                 "vz",
                 "--vz-rosetta",
@@ -120,8 +242,7 @@ pub fn install_colima(root: PathBuf) -> Result<ColimaSetupResult, String> {
         }
     }
     let environment = collect_environment(root);
-    let ok = command_succeeds(&colima, &["status"])
-        && command_succeeds(&resolve_tool("docker"), &["--context", "colima", "info"]);
+    let ok = environment.runtimes.readiness(LinuxRuntime::Colima) == Readiness::Ready;
     Ok(ColimaSetupResult {
         ok,
         detail: if ok {
@@ -176,14 +297,55 @@ fn host_os() -> (String, String) {
     }
 }
 
-fn command_succeeds(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
-        .args(args)
-        .stdout(Stdio::null())
+pub(crate) fn command_succeeds(program: &str, args: &[&str]) -> bool {
+    let mut command = if Path::new(program)
+        .file_name()
+        .is_some_and(|n| n == "docker")
+    {
+        docker_command(program)
+    } else {
+        Command::new(program)
+    };
+    command.args(args);
+    if Path::new(program)
+        .file_name()
+        .is_some_and(|name| name == "colima")
+    {
+        command.env("PATH", tool_path());
+    }
+    read_command(command).is_some()
+}
+
+// Read stdout concurrently so a long container list cannot fill the pipe.
+// Only the short-lived diagnostic client is terminated on timeout.
+fn read_command(mut command: Command) -> Option<String> {
+    use std::time::{Duration, Instant};
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || std::io::read_to_string(stdout));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    reader.join().ok()?.ok()
+                } else {
+                    None
+                }
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 fn command_line(program: &str, args: &[&str]) -> Option<String> {
@@ -197,5 +359,198 @@ fn command_line(program: &str, args: &[&str]) -> Option<String> {
         None
     } else {
         Some(line.to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelperStatus {
+    Configured,
+    MissingConfigured,
+    Available,
+    Missing,
+    Unknown,
+}
+
+// Deserialize only helper selectors. Never invoke a helper, query the keychain,
+// display registry names or propagate Docker configuration errors to the UI.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct HelperConfig {
+    creds_store: String,
+    cred_helpers: std::collections::HashMap<String, String>,
+}
+
+fn helper_status(config: HelperConfig, exists: impl Fn(&str) -> bool) -> HelperStatus {
+    let configured = std::iter::once(&config.creds_store)
+        .chain(config.cred_helpers.values())
+        .filter(|s| !s.is_empty());
+    let mut found = false;
+    for suffix in configured {
+        if !suffix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        {
+            return HelperStatus::Unknown;
+        }
+        if !exists(&format!("docker-credential-{suffix}")) {
+            return HelperStatus::MissingConfigured;
+        }
+        found = true;
+    }
+    if found {
+        HelperStatus::Configured
+    } else if exists("docker-credential-osxkeychain") || exists("docker-credential-desktop") {
+        HelperStatus::Available
+    } else {
+        HelperStatus::Missing
+    }
+}
+
+pub fn registry_helper() -> HelperStatus {
+    let Some(dir) = std::env::var_os("DOCKER_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".docker")))
+    else {
+        return HelperStatus::Unknown;
+    };
+    let config = match std::fs::File::open(dir.join("config.json")) {
+        Ok(file) => match serde_json::from_reader(file) {
+            Ok(config) => config,
+            Err(_) => return HelperStatus::Unknown,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HelperConfig::default(),
+        Err(_) => return HelperStatus::Unknown,
+    };
+    helper_status(config, docker_helper_available)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_context_is_rejected_before_query_and_local_uses_selected_context() {
+        assert_eq!(
+            list_local(LinuxRuntime::Docker, |args| {
+                assert_eq!(args[0], "context");
+                Some("ssh://example.invalid".into())
+            }),
+            Err(ListError::NonLocal)
+        );
+        let rows = list_local(LinuxRuntime::Colima, |args| {
+            if args[0] == "context" {
+                assert_eq!(args[2], "colima");
+                Some("unix:///tmp/example.sock".into())
+            } else {
+                assert_eq!(args[1], "colima");
+                assert_eq!(args[2], "ps");
+                Some(String::new())
+            }
+        })
+        .unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn spotlight_results_in_trash_or_install_staging_are_excluded_without_io() {
+        for path in [
+            "/Users/example/.Trash/Docker.app",
+            "/Volumes/Data/.Trashes/501/Docker.app",
+            "/Volumes/Data/.Trash-501/Tailscale.app",
+            "/Library/com.docker.install/in_progress/Docker.app",
+        ] {
+            assert!(!application_location(Path::new(path)));
+        }
+        assert!(application_location(Path::new(
+            "/Users/example/Applications/Other/Docker.app"
+        )));
+        assert!(application_location(Path::new(
+            "/Applications/Tailscale.app"
+        )));
+    }
+
+    #[test]
+    fn helper_checks_only_executable_names() {
+        let config = || {
+            serde_json::from_str(r#"{"auths":{"sample":{}},"credsStore":"desktop","credHelpers":{"sample":"other"}}"#).unwrap()
+        };
+        assert_eq!(helper_status(config(), |_| true), HelperStatus::Configured);
+        assert_eq!(
+            helper_status(config(), |name| name == "docker-credential-desktop"),
+            HelperStatus::MissingConfigured
+        );
+        assert_eq!(
+            helper_status(HelperConfig::default(), |_| false),
+            HelperStatus::Missing
+        );
+        assert_eq!(
+            helper_status(HelperConfig::default(), |n| n
+                == "docker-credential-osxkeychain"),
+            HelperStatus::Available
+        );
+        let unsafe_name = serde_json::from_str(r#"{"credsStore":"../invalid"}"#).unwrap();
+        assert_eq!(
+            helper_status(unsafe_name, |_| panic!()),
+            HelperStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn cli_is_not_desktop_and_a_running_vm_needs_a_reachable_engine() {
+        let probe = probe_runtimes(false, |_, args| !args.contains(&"colima"));
+        assert_eq!(
+            probe.readiness(LinuxRuntime::Docker),
+            Readiness::MissingRuntime
+        );
+        assert_eq!(
+            probe.readiness(LinuxRuntime::Colima),
+            Readiness::Unreachable
+        );
+        let probe = probe_runtimes(true, |_, args| args != ["--version"]);
+        assert_eq!(probe.readiness(LinuxRuntime::Colima), Readiness::MissingCli);
+        assert_eq!(probe.readiness(LinuxRuntime::Docker), Readiness::MissingCli);
+        let probe = probe_runtimes(true, |program, args| {
+            program != "pgrep" && !args.contains(&"desktop-linux")
+        });
+        assert_eq!(probe.readiness(LinuxRuntime::Docker), Readiness::Stopped);
+        let probe = probe_runtimes(true, |_, args| args != ["status"]);
+        assert_eq!(probe.readiness(LinuxRuntime::Colima), Readiness::Stopped);
+        assert_eq!(probe.readiness(LinuxRuntime::Docker), Readiness::Ready);
+        let probe = probe_runtimes(true, |_, args| !args.contains(&"desktop-linux"));
+        assert_eq!(
+            probe.readiness(LinuxRuntime::Docker),
+            Readiness::Unreachable
+        );
+        assert_eq!(probe.readiness(LinuxRuntime::Colima), Readiness::Ready);
+    }
+
+    #[test]
+    fn list_only_running_in_selected_context() {
+        for (runtime, name) in [
+            (LinuxRuntime::Docker, "desktop-linux"),
+            (LinuxRuntime::Colima, "colima"),
+        ] {
+            assert_eq!(
+                list_args(runtime),
+                [
+                    "--context",
+                    name,
+                    "ps",
+                    "--format",
+                    "{{.Names}}\t{{.Image}}\t{{.Status}}"
+                ]
+            );
+        }
+        assert!(parse_containers("").unwrap().is_empty());
+        let rows = parse_containers(
+            "db\tpostgres:17\tUp 2 hours (healthy)\nworker\torg/image:v1\tUp 1 minute\n",
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status, "Up 2 hours (healthy)");
+        assert_eq!(rows[1].name, "worker");
+        assert_eq!(rows[1].image, "org/image:v1");
+        assert_eq!(parse_containers("bad row"), Err(ListError::InvalidOutput));
     }
 }

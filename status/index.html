@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MiniRunner · Status</title>
+<style>
+:root{color-scheme:dark;font:16px -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#edf4fc;background:#0c111a}
+body{margin:clamp(28px,8vw,96px) auto;padding:0 22px;max-width:780px}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{margin-bottom:32px}h1,h2,p{margin:0}h1{font-size:27px;letter-spacing:-1px}
+h2{font-size:20px}button{font:inherit;font-weight:600;background:#b2e7dc;border:0;border-radius:12px;padding:10px 15px;color:#063f3c;cursor:pointer}
+section{background:#151f2c;border:1px solid #283749;padding:clamp(16px,4vw,28px);border-radius:20px;margin:16px 0}
+small,p{color:#adc0d4;font-size:14px;line-height:1.6}p{margin-top:9px}
+strong{color:#99e4cd;font-size:15px}.warn{color:#ffcd86}
+dl{margin:24px 0 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(88px,1fr));gap:18px}dt{color:#adc0d4;font-size:13px}dd{margin:6px 0 0;font-size:clamp(19px,4vw,28px);font-weight:600;font-variant-numeric:tabular-nums}
+</style>
+<header><h1>MiniRunner</h1><button id="refresh">Refresh</button></header>
+<main aria-live="polite">
+<section><div class="row"><h2>Mac mini</h2><strong id="mac">Unknown</strong></div>
+<p id="seen">No successful check yet</p><dl id="host"></dl></section>
+<section><div class="row"><h2 id="runnerTitle">Runner</h2><strong id="state">Unknown</strong></div>
+<p id="sample">Waiting for a sample</p><dl id="jobs"></dl></section>
+<section id="providers" hidden><h2 id="providersTitle">Connected repositories</h2>
+<p id="queueNote">GitHub Actions job counts from the last minute</p><dl id="hosted"></dl></section>
+</main>
+<small id="hint">Read-only · Checks every 30 seconds while visible. Mac responses expire after 90 seconds. Runner samples expire after two minutes.</small>
+<script>
+const el=id=>document.getElementById(id);
+const stamp=n=>new Date(n*1000).toLocaleString();
+const korean=/^ko(-|$)/i.test(navigator.language||'');
+const words={
+  'Unknown':'알 수 없음','Responded':'응답 확인','Checking':'확인 중','Stale':'갱신 지연',
+  'Monitoring':'모니터링 중','Attention':'확인 필요','Paused':'일시정지됨','Draining':'작업 후 종료',
+  'Access denied':'접근 거부','Unavailable':'조회 실패','Invalid response':'잘못된 응답',
+  'Offline':'기기 오프라인','Unreachable':'연결 실패','Last response':'최근 응답','Last sample':'최근 상태',
+  'Check your private network identity.':'Tailscale 로그인 계정과 허용된 기기를 확인하세요.',
+  'No successful check yet':'아직 응답을 받지 못했습니다.','No current runner sample':'최근 러너 상태가 없습니다.',
+  '1 min load':'1분 평균 부하','CPU cores':'CPU 코어','Disk free':'디스크 여유','Busy':'실행 중','Idle':'유휴 러너',
+  'Free':'배정 가능','Limit / max':'현재 한도 / 최대','RAM':'메모리','Mac queued':'Mac 대기',
+  'GitHub running':'GitHub 실행 중','GitHub queued':'GitHub 대기',
+  'Blacksmith running':'Blacksmith 실행 중','Blacksmith queued':'Blacksmith 대기'
+};
+const tr=label=>korean && Object.hasOwn(words,label)?words[label]:label;
+if(korean){
+  document.documentElement.lang='ko';
+  document.title='MiniRunner · 상태';
+  el('refresh').textContent='새로고침';
+  el('runnerTitle').textContent='러너';
+  el('providersTitle').textContent='연결된 저장소';
+  el('queueNote').textContent='최근 1분 이내에 조회한 GitHub Actions 작업 수';
+  el('hint').textContent='읽기 전용 · 화면이 열려 있을 때 30초마다 확인합니다. Mac 응답은 90초, 러너 상태는 2분이 지나면 만료됩니다.';
+}
+function metrics(id, values) {
+  el(id).replaceChildren();
+  for(const [label,value] of Object.entries(values)){
+    const box=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');
+    dt.textContent=tr(label);dd.textContent=value;box.append(dt,dd);el(id).append(box);
+  }
+}
+let last, failure='Checking', pending=false;
+function render(){
+  const age=last?Date.now()/1000-last.checked:Infinity;
+  const online=!failure && age>=-60 && age<90;
+  el('mac').textContent=tr(online?'Responded':failure||'Stale');
+  el('mac').className=online?'':'warn';
+  el('seen').textContent=last?tr('Last response')+' · '+stamp(last.checked):
+    tr(failure==='Access denied'?'Check your private network identity.':'No successful check yet');
+  metrics('host',online?{'1 min load':last.load,'CPU cores':last.cores,'Disk free':last.disk+' GiB'}:{});
+  // A runner observation is meaningful only while the Mac report is trusted.
+  const sampled=online && Number.isInteger(last.sample) && last.sample>0 && last.sample<=last.checked;
+  const stale=sampled && (last.state==='stale' || Date.now()/1000-last.sample>120);
+  const fresh=sampled && !stale && ['monitoring','paused','draining','attention'].includes(last.state)
+    && ['busy','idle','free','capacity','maximum','cpu','memory'].every(k=>Number.isFinite(last[k]));
+  const state=stale?'stale':fresh?last.state:'unknown';
+  el('state').textContent=tr(state[0].toUpperCase()+state.slice(1));
+  el('state').className=state==='monitoring'?'':'warn';
+  el('sample').textContent=sampled?tr('Last sample')+' · '+stamp(last.sample):tr('No current runner sample');
+  metrics('jobs',fresh?{'Busy':last.busy,'Idle':last.idle,'Free':last.free,'Limit / max':last.capacity+' / '+last.maximum,'Mac CPU':last.cpu+'%','RAM':last.memory+'%'}:{});
+  const counts={};
+  const queueAge=fresh?Date.now()/1000-last.queueSample:Infinity;
+  if(fresh && Number.isInteger(last.queueSample) && last.queueSample>0
+      && last.queueSample<=last.sample && queueAge>=0 && queueAge<=60){
+    if(Number.isInteger(last.localQueued) && last.localQueued>=0 && last.localQueued<=100000)
+      counts['Mac queued']=last.localQueued;
+    for(const name of ['GitHub','Blacksmith']){
+      const v=last[name.toLowerCase()];
+      if(v && [v.running,v.queued].every(n=>Number.isInteger(n)&&n>=0&&n<=100000)){
+        counts[name+' running']=v.running;
+        counts[name+' queued']=v.queued;
+      }
+    }
+  }
+  metrics('hosted',counts);
+  el('providers').hidden=Object.keys(counts).length===0;
+}
+async function check(){
+  if(pending||document.hidden)return;
+  pending=true;el('refresh').disabled=true;
+  try {
+    const r=await fetch('/status',{cache:'no-store',redirect:'error',signal:AbortSignal.timeout(7000)});
+    if(r.status===401||r.status===403){last=undefined;failure='Access denied';return}
+    if(!r.ok){failure='Unavailable';return}
+    const data=await r.json();
+    if(data?.version!==1||!['checked','load','cores','disk'].every(k=>Number.isFinite(data[k]))){
+      failure='Invalid response';return
+    }
+    last=data; failure='';
+  } catch(e){failure=navigator.onLine===false?'Offline':'Unreachable'}
+  finally{pending=false;el('refresh').disabled=false;render()}
+}
+el('refresh').onclick=check;document.addEventListener('visibilitychange',()=>{render();check()});
+setInterval(check,30000);setInterval(render,10000);check();
+</script>
+</html>

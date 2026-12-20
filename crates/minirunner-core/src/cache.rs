@@ -524,12 +524,12 @@ mod tests {
         fs::write(root.join("pnpm/keep/store"), b"warm").unwrap();
         let outside = dir.path().join("secret");
         fs::write(&outside, b"nope").unwrap();
-        let err = apply_deletions(&root, &[outside.clone()]).unwrap_err();
+        let err = apply_deletions(&root, std::slice::from_ref(&outside)).unwrap_err();
         assert!(matches!(err, CacheError::UnsafePath(_)));
         assert_eq!(fs::read(&outside).unwrap(), b"nope");
 
         let target = root.join("pnpm/keep");
-        apply_deletions(&root, &[target.clone()]).unwrap();
+        apply_deletions(&root, std::slice::from_ref(&target)).unwrap();
         assert!(!target.exists());
     }
 

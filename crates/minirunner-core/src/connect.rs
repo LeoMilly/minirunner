@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AuthMode, GithubConfig, Scope};
+use crate::config::{AuthMode, GithubConfig, LinuxRuntime, Scope};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionEvidence {
@@ -65,12 +65,54 @@ pub struct EnvironmentProbe {
     pub available_ram_gb: f64,
     pub disk_free_gb: f64,
     pub disk_total_gb: f64,
-    pub docker_installed: bool,
-    pub docker_running: bool,
-    pub docker_detail: String,
-    pub colima_installed: bool,
-    pub colima_running: bool,
-    pub colima_detail: String,
+    pub runtimes: Runtimes,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeStatus {
+    pub installed: bool,
+    pub running: bool,
+    pub reachable: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Runtimes {
+    pub docker_cli: bool,
+    pub desktop: RuntimeStatus,
+    pub colima: RuntimeStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    MissingRuntime,
+    MissingCli,
+    Stopped,
+    Unreachable,
+    Ready,
+}
+
+impl Runtimes {
+    pub fn status(&self, runtime: LinuxRuntime) -> RuntimeStatus {
+        match runtime {
+            LinuxRuntime::Docker => self.desktop,
+            LinuxRuntime::Colima => self.colima,
+        }
+    }
+
+    pub fn readiness(&self, runtime: LinuxRuntime) -> Readiness {
+        let status = self.status(runtime);
+        if !status.installed {
+            Readiness::MissingRuntime
+        } else if !self.docker_cli {
+            Readiness::MissingCli
+        } else if !status.running {
+            Readiness::Stopped
+        } else if !status.reachable {
+            Readiness::Unreachable
+        } else {
+            Readiness::Ready
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,6 +125,7 @@ pub struct StatusCard {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnvironmentReport {
+    pub runtimes: Runtimes,
     pub os_name: String,
     pub os_version: String,
     pub ram_gb: f64,
@@ -224,7 +267,7 @@ pub fn colima_vm_size(ram_gb: f64, available_gb: f64) -> (u32, u32) {
 
 pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
     let mut tips = Vec::new();
-    let runtime_ready = probe.colima_running || probe.docker_running;
+
     let os_health = if probe.os_name == "macos" {
         "ok"
     } else {
@@ -287,37 +330,19 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
         )
     };
 
-    let colima = runtime_card(
-        "colima",
-        "Colima",
-        probe.colima_installed,
-        probe.colima_running,
-        &probe.colima_detail,
-        runtime_ready,
-    );
+    let runtimes = probe.runtimes;
+    let colima = runtime_card("colima", "Colima", runtimes.readiness(LinuxRuntime::Colima));
     let docker = runtime_card(
         "docker",
-        "Docker",
-        probe.docker_installed,
-        probe.docker_running,
-        &probe.docker_detail,
-        runtime_ready,
+        "Docker Desktop",
+        runtimes.readiness(LinuxRuntime::Docker),
     );
-    if !runtime_ready {
-        if !probe.colima_installed && !probe.docker_installed {
-            tips.push(
-                "Install Colima, start it, then check again. Linux workers need Colima or Docker Desktop."
-                    .into(),
-            );
-        } else {
-            tips.push(
-                "Start Colima or Docker Desktop, then check again. The daemon is installed but not running."
-                    .into(),
-            );
-        }
+    if !runtimes.docker_cli {
+        tips.push("Install the Docker CLI for Colima or use Docker Desktop’s bundled CLI.".into());
     }
 
     EnvironmentReport {
+        runtimes,
         os_name: probe.os_name.clone(),
         os_version: probe.os_version.clone(),
         ram_gb: probe.ram_gb,
@@ -349,35 +374,24 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
     }
 }
 
-fn runtime_card(
-    id: &str,
-    title: &str,
-    installed: bool,
-    running: bool,
-    detail: &str,
-    other_runtime_ready: bool,
-) -> StatusCard {
-    let (health, fallback) = if running {
-        ("ok", format!("{title} is running"))
-    } else if installed {
-        ("warn", format!("{title} is installed but not running"))
-    } else if other_runtime_ready {
-        (
-            "ok",
-            format!("{title} is not installed. Another container runtime is already running."),
-        )
-    } else {
-        ("warn", format!("{title} is not installed"))
+fn runtime_card(id: &str, title: &str, state: Readiness) -> StatusCard {
+    let detail = match state {
+        Readiness::MissingRuntime => "Not installed",
+        Readiness::MissingCli => "Docker CLI not found",
+        Readiness::Stopped => "Installed but not running",
+        Readiness::Unreachable => "Running but Docker engine unreachable",
+        Readiness::Ready => "Running and Docker engine reachable",
     };
     StatusCard {
         id: id.into(),
         title: title.into(),
-        health: health.into(),
-        detail: if detail.trim().is_empty() {
-            fallback
+        health: if state == Readiness::Ready {
+            "ok"
         } else {
-            detail.to_string()
-        },
+            "warn"
+        }
+        .into(),
+        detail: detail.into(),
     }
 }
 
@@ -505,12 +519,19 @@ mod tests {
             available_ram_gb: 10.0,
             disk_free_gb: 40.0,
             disk_total_gb: 256.0,
-            docker_installed: true,
-            docker_running: true,
-            docker_detail: "Docker 27.3 is running".into(),
-            colima_installed: false,
-            colima_running: false,
-            colima_detail: String::new(),
+            runtimes: Runtimes {
+                docker_cli: true,
+                desktop: RuntimeStatus {
+                    installed: true,
+                    running: true,
+                    reachable: true,
+                },
+                colima: RuntimeStatus {
+                    installed: false,
+                    running: false,
+                    reachable: false,
+                },
+            },
         });
         assert!(ready
             .cards
@@ -521,7 +542,7 @@ mod tests {
         assert!(ready
             .cards
             .iter()
-            .any(|card| card.id == "colima" && card.health == "ok"));
+            .any(|card| card.id == "colima" && card.health == "warn"));
 
         let stopped = assess_environment(&EnvironmentProbe {
             os_name: "macos".into(),
@@ -530,21 +551,28 @@ mod tests {
             available_ram_gb: 10.0,
             disk_free_gb: 40.0,
             disk_total_gb: 256.0,
-            docker_installed: true,
-            docker_running: false,
-            docker_detail: String::new(),
-            colima_installed: false,
-            colima_running: false,
-            colima_detail: String::new(),
+            runtimes: Runtimes {
+                docker_cli: true,
+                desktop: RuntimeStatus {
+                    installed: true,
+                    running: false,
+                    reachable: false,
+                },
+                colima: RuntimeStatus {
+                    installed: false,
+                    running: false,
+                    reachable: false,
+                },
+            },
         });
         assert!(stopped
             .cards
             .iter()
             .any(|card| card.id == "docker" && card.health == "warn"));
         assert!(stopped
-            .tips
+            .cards
             .iter()
-            .any(|tip| tip.contains("installed but not running")));
+            .any(|card| card.detail == "Installed but not running"));
 
         let missing = assess_environment(&EnvironmentProbe {
             os_name: "linux".into(),
@@ -553,12 +581,19 @@ mod tests {
             available_ram_gb: 2.0,
             disk_free_gb: 10.0,
             disk_total_gb: 40.0,
-            docker_installed: false,
-            docker_running: false,
-            docker_detail: String::new(),
-            colima_installed: false,
-            colima_running: false,
-            colima_detail: String::new(),
+            runtimes: Runtimes {
+                docker_cli: false,
+                desktop: RuntimeStatus {
+                    installed: false,
+                    running: false,
+                    reachable: false,
+                },
+                colima: RuntimeStatus {
+                    installed: false,
+                    running: false,
+                    reachable: false,
+                },
+            },
         });
         assert!(missing
             .cards
@@ -572,10 +607,7 @@ mod tests {
             .cards
             .iter()
             .any(|card| card.id == "os" && card.health == "warn"));
-        assert!(missing
-            .tips
-            .iter()
-            .any(|tip| tip.contains("Install Colima")));
+        assert!(missing.tips.iter().any(|tip| tip.contains("Docker CLI")));
         assert!(missing.tips.iter().any(|tip| tip.contains("12 GB")));
         assert!(missing.tips.iter().any(|tip| tip.contains("macOS")));
 
@@ -586,12 +618,19 @@ mod tests {
             available_ram_gb: 6.0,
             disk_free_gb: 18.0,
             disk_total_gb: 256.0,
-            docker_installed: false,
-            docker_running: false,
-            docker_detail: String::new(),
-            colima_installed: true,
-            colima_running: true,
-            colima_detail: String::new(),
+            runtimes: Runtimes {
+                docker_cli: true,
+                desktop: RuntimeStatus {
+                    installed: false,
+                    running: false,
+                    reachable: false,
+                },
+                colima: RuntimeStatus {
+                    installed: true,
+                    running: true,
+                    reachable: true,
+                },
+            },
         });
         assert!(tight
             .cards
@@ -601,9 +640,9 @@ mod tests {
             .cards
             .iter()
             .any(|card| card.id == "disk" && card.health == "warn"));
-        assert!(tight
-            .tips
-            .iter()
-            .all(|tip| !tip.contains("Start Colima or Docker Desktop")));
+        assert_eq!(
+            tight.runtimes.readiness(LinuxRuntime::Colima),
+            Readiness::Ready
+        );
     }
 }

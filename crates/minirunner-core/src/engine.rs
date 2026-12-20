@@ -3,6 +3,9 @@
 //! without opening a socket.
 
 pub mod lifecycle;
+pub mod pool;
+mod priority;
+pub use priority::Reservations;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
@@ -13,8 +16,9 @@ use crate::cache::{
     apply_deletions, gb_to_bytes, plan_eviction, CacheError, CacheRecord, EvictConfig, EvictPlan,
 };
 use crate::config::{linux_memory_cap_gb, Config, ConfigError, Provider, ProviderKind};
-use crate::github::BillingUsage;
+use crate::github::{BillingUsage, HostedJobs};
 use crate::monitor::{HysteresisController, PauseReason, Sample, ScaleDirective};
+use crate::router::Capacity;
 use crate::router::{select_overflow, PublishPlanner, PublishReason, RouterPayload, SyncRecord};
 use crate::runner::{
     assert_safe_work_dir, plan_fleet, runner_labels, FleetGoal, JitSource, LaunchPlan, LinuxLaunch,
@@ -33,21 +37,11 @@ pub enum CoreError {
     Cache(#[from] CacheError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct JobDistribution {
     pub local: u32,
     pub github_free: u32,
     pub external: u32,
-}
-
-impl Default for JobDistribution {
-    fn default() -> Self {
-        Self {
-            local: 0,
-            github_free: 0,
-            external: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +104,8 @@ pub struct HistoryPoint {
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct WorkerView {
+    #[serde(default)]
+    pub repository: String,
     pub id: String,
     pub os: String,
     pub status: String,
@@ -154,6 +150,16 @@ pub struct CredentialStatus {
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub queue_sampled_at: Option<u64>,
+    #[serde(default)]
+    pub local_queued: Option<usize>,
+    #[serde(default)]
+    pub hosted_jobs: Option<HostedJobs>,
+    #[serde(default)]
+    pub reservations: Option<Reservations>,
+    #[serde(default)]
+    pub repositories: Vec<pool::RepoView>,
     pub cpu_percent: f32,
     pub mem_used_percent: f32,
     pub mem_pressure: String,
@@ -206,6 +212,7 @@ pub struct Engine<S, J> {
     manual_pause: bool,
     draining: bool,
     billing: BillingUsage,
+    pool: pool::Pool,
     billing_at: u64,
     last_error: Option<String>,
     id_counter: u64,
@@ -230,11 +237,14 @@ where
         std::fs::create_dir_all(&work_root).map_err(RunnerError::from)?;
         let work_root = work_root.canonicalize().unwrap_or(work_root);
         let scaler = HysteresisController::from_config(&config);
-        let planner = PublishPlanner::new(
-            config.router.heartbeat_interval_sec,
-            config.router.push_on_change,
-        );
+        let planner = PublishPlanner::for_router(&config.router);
         let payload = RouterPayload {
+            capacity: Capacity::default(),
+            offline: false,
+            org_variable: config.github.scope == crate::config::Scope::Org,
+            offline_timeout_sec: config.router.offline_timeout_sec,
+            blacksmith_budget_usd: 0,
+            github_enabled: false,
             billing_at: 0,
             github_jobs: 0,
             free_slots: 0,
@@ -263,6 +273,7 @@ where
             seen_remote: HashSet::new(),
             manual_pause: false,
             draining: false,
+            pool: Default::default(),
             billing: BillingUsage::default(),
             billing_at: 0,
             last_error: None,
@@ -310,27 +321,35 @@ where
         self.billing = billing;
     }
 
-    // GitHub Free includes $12/month. Keep $0.60 in reserve and budget
-    // 31 billed minutes per 30-minute Linux job, including rounding.
+    // Keep 100 one-minute slim routes plus the current (possibly unreported)
+    // route. Match the offline calculation in route.yml. Units are mills.
+    // Standard Linux builds have a 30-minute timeout plus rounding margin.
     fn github_jobs(&self, now: u64) -> u32 {
+        self.verified_github_jobs(now).unwrap_or(0)
+    }
+
+    // A verified empty balance may allow opted-in overflow. A failed lookup
+    // must not silently turn a free build into a paid one.
+    fn verified_github_jobs(&self, now: u64) -> Option<u32> {
         let BillingUsage::Available {
             gross_amount: Some(gross),
             net_amount,
             ..
         } = self.billing
         else {
-            return 0;
+            return None;
         };
         if !gross.is_finite()
             || gross < 0.0
-            || net_amount.is_some_and(|v| v > 0.0)
+            || net_amount != Some(0.0)
             || self.billing_at > now
             || now - self.billing_at > 300
             || crate::timeutil::year_month(now) != crate::timeutil::year_month(self.billing_at)
         {
-            return 0;
+            return None;
         }
-        (11_400u32.saturating_sub((gross * 1000.).ceil() as u32)) / (31 * 6)
+        const ROUTE_RESERVE: u32 = (100 + 1) * 2;
+        Some((12_000 - ROUTE_RESERVE).saturating_sub((gross * 1000.).ceil() as u32) / (31 * 6))
     }
 
     pub fn set_credential_flags(&mut self, pat_configured: bool, app_key_configured: bool) {
@@ -380,10 +399,10 @@ where
     pub fn apply_config(&mut self, config: Config) -> Result<(), ConfigError> {
         config.validate()?;
         self.scaler.apply_config(&config);
-        self.planner = PublishPlanner::new(
-            config.router.heartbeat_interval_sec,
-            config.router.push_on_change,
-        );
+        self.planner = PublishPlanner::for_router(&config.router);
+        if self.config.github != config.github {
+            self.pool = Default::default();
+        }
         self.billing = BillingUsage::default();
         self.config = config;
         Ok(())
@@ -457,8 +476,16 @@ where
         let goal = FleetGoal {
             accept_jobs: directive.accept_jobs(),
             max_concurrent: configured_cap,
-            min_idle: self.config.runners.min_idle,
-            max_idle: self.config.runners.max_idle,
+            min_idle: if self.config.github.repositories.is_empty() {
+                self.config.runners.min_idle
+            } else {
+                0
+            },
+            max_idle: if self.config.github.repositories.is_empty() {
+                self.config.runners.max_idle
+            } else {
+                configured_cap
+            },
             os_mode: self.config.runners.os_mode,
         };
         let restarts: Vec<_> = self
@@ -471,6 +498,21 @@ where
             match self.stop_idle(&id) {
                 Ok(()) => stopped.push(id),
                 Err(e) => errors.push(e.to_string()),
+            }
+        }
+        if !self.config.github.repositories.is_empty() {
+            let expired: Vec<_> = self
+                .workers
+                .iter()
+                .filter(|w| {
+                    w.state == WorkerState::Idle && input.now.saturating_sub(w.started_unix) >= 120
+                })
+                .map(|w| w.id.clone())
+                .collect();
+            for id in expired {
+                if let Err(e) = self.stop_idle(&id) {
+                    errors.push(e.to_string())
+                }
             }
         }
         let plan = plan_fleet(&self.workers, &goal);
@@ -642,7 +684,18 @@ where
     }
 
     pub fn offline_payload(&self, now: u64) -> RouterPayload {
+        let capacity = self.capacity(now);
         RouterPayload {
+            capacity,
+            offline: true,
+            org_variable: self.config.github.scope == crate::config::Scope::Org,
+            offline_timeout_sec: self.config.router.offline_timeout_sec,
+            blacksmith_budget_usd: if capacity.blacksmith_offline {
+                self.config.router.blacksmith_budget_usd
+            } else {
+                0
+            },
+            github_enabled: self.config.router.enabled && self.config.router.github_enabled,
             billing_at: 0,
             github_jobs: 0,
             free_slots: 0,
@@ -708,7 +761,17 @@ where
             crate::config::AuthMode::GithubApp => "github_app",
             crate::config::AuthMode::Pat => "pat",
         };
+        let activity = self.pool.activity(&self.config.github, self.now_hint);
         Snapshot {
+            queue_sampled_at: activity.as_ref().map(|a| a.at),
+            local_queued: activity.as_ref().map(|a| a.local),
+            hosted_jobs: activity.map(|a| a.hosted),
+            reservations: if self.config.router.enabled && !self.config.router.publish_state {
+                priority::Reservations::read(&self.work_root, self.now_hint)
+            } else {
+                None
+            },
+            repositories: self.pool.views(&self.config.github, &self.workers),
             cpu_percent: sample.map(|item| item.cpu_percent).unwrap_or(0.0),
             mem_used_percent: sample.map(|item| item.mem_used_percent).unwrap_or(0.0),
             mem_pressure: sample
@@ -795,11 +858,61 @@ where
         }
     }
 
+    fn capacity(&self, now: u64) -> Capacity {
+        let policy = &self.config.router;
+        let activity = self.pool.activity(&self.config.github, now);
+        let jobs = activity.as_ref().map(|a| a.hosted);
+        let room = |limit: Option<u32>, counts: Option<crate::github::JobCounts>| {
+            limit
+                .map(|n| counts.map_or(0, |c| n.saturating_sub(c.running).saturating_sub(c.queued)))
+        };
+        Capacity {
+            sampled_at: if policy.github_max_concurrent.is_some()
+                || policy.blacksmith_max_concurrent.is_some()
+            {
+                activity.map(|a| a.at)
+            } else {
+                None
+            },
+            github: room(policy.github_max_concurrent, jobs.map(|j| j.github)),
+            blacksmith: room(policy.blacksmith_max_concurrent, jobs.map(|j| j.blacksmith)),
+            retry_seconds: policy.retry_seconds,
+            blacksmith_offline: policy.enabled
+                && policy.blacksmith_enabled
+                && policy.blacksmith_offline
+                && !self.manual_pause,
+        }
+    }
+
     fn build_payload(&self, now: u64, accept_jobs: bool) -> RouterPayload {
         RouterPayload {
+            capacity: self.capacity(now),
+            github_enabled: self.config.router.enabled && self.config.router.github_enabled,
+            offline: false,
+            org_variable: self.config.github.scope == crate::config::Scope::Org,
+            offline_timeout_sec: self.config.router.offline_timeout_sec,
+            blacksmith_budget_usd: if self.config.router.enabled
+                && self.config.router.blacksmith_enabled
+                && !self.manual_pause
+                && !self.draining
+            {
+                self.config.router.blacksmith_budget_usd
+            } else {
+                0
+            },
             billing_at: self.billing_at,
-            github_jobs: self.github_jobs(now),
-            free_slots: if accept_jobs {
+            github_jobs: if self.config.router.enabled && self.config.router.github_enabled {
+                self.github_jobs(now)
+            } else {
+                0
+            },
+            free_slots: if !self.config.router.mac_enabled {
+                0
+            } else if accept_jobs && !self.config.github.repositories.is_empty() {
+                self.last_directive
+                    .max_concurrent()
+                    .saturating_sub(self.workers.len() as u32)
+            } else if accept_jobs {
                 self.workers
                     .iter()
                     .filter(|worker| worker.state == WorkerState::Idle)
@@ -983,6 +1096,11 @@ fn worker_view(worker: &Worker, now: u64) -> WorkerView {
         WorkerState::Exited => "exited",
     };
     WorkerView {
+        repository: worker
+            .registration
+            .as_ref()
+            .map(|r| r.target.clone())
+            .unwrap_or_default(),
         id: worker.id.clone(),
         os: worker.os.as_str().into(),
         status: status.into(),
@@ -1026,15 +1144,44 @@ mod tests {
     }
 
     #[test]
+    fn slim_policy_tracks_preference_and_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine_in(dir.path(), Config::default());
+        engine.config.router.enabled = true;
+        engine.config.router.blacksmith_enabled = true;
+        engine.config.router.blacksmith_budget_usd = 3;
+        engine.config.router.offline_timeout_sec = 45;
+        engine.config.router.mac_enabled = false;
+        engine.config.github.repositories = vec!["owner/repo".into()];
+        let state = engine.build_payload(100, true);
+        assert_eq!(state.free_slots, 0);
+        assert_eq!(state.blacksmith_budget_usd, 3);
+        assert_eq!(state.offline_timeout_sec, 45);
+        assert!(state.github_enabled);
+        let offline = engine.offline_payload(101);
+        assert_eq!(offline.blacksmith_budget_usd, 0);
+        assert!(offline.offline && offline.github_enabled);
+        assert!(!offline.materially_eq(&state));
+        engine.config.router.blacksmith_offline = true;
+        assert_eq!(engine.offline_payload(102).blacksmith_budget_usd, 3);
+        engine.pause();
+        assert_eq!(engine.offline_payload(103).blacksmith_budget_usd, 0);
+    }
+
+    #[test]
     fn hosted_jobs_require_fresh_monthly_headroom() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = engine_in(dir.path(), Config::default());
+        engine.config.router.enabled = true;
+        engine.config.router.github_enabled = true;
         let now = 1_704_067_200;
         assert_eq!(engine.github_jobs(now), 0);
         for (gross, expected) in [
             (None, 0),
-            (Some(11.20), 1),
-            (Some(11.30), 0),
+            (Some(11.20), 3),
+            (Some(11.612), 1),
+            (Some(11.613), 0),
+            (Some(11.80), 0),
             (Some(12.), 0),
         ] {
             engine.set_billing(BillingUsage::Available {
@@ -1063,6 +1210,7 @@ mod tests {
             included_minutes: 2_000.0,
             percent: 5.0,
         });
+        engine.billing_at = 1_000;
 
         let first = engine.tick(input(1_000, Sample::healthy(1_000), vec![]));
         assert_eq!(first.spawned.len(), 1);
@@ -1120,6 +1268,8 @@ mod tests {
             included_minutes: 2_000.0,
             percent: 90.0,
         });
+        // Only the percentage changed, not the sample's publication timestamp.
+        engine.billing_at = 1_000;
         let overflow = engine.tick(input(1_040, Sample::healthy(1_040), vec![]));
         assert!(overflow.publish.is_none());
         assert_eq!(overflow.free_slots, 0);

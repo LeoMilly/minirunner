@@ -40,6 +40,23 @@ pub fn status() {
             "{} busy, {} idle, {} available",
             snapshot.active_slots, snapshot.idle_slots, snapshot.free_slots
         );
+        if let Some(queued) = snapshot.local_queued {
+            println!("This Mac · {queued} queued");
+        }
+        if let Some(jobs) = snapshot.hosted_jobs {
+            for (name, totals) in [("GitHub", jobs.github), ("Blacksmith", jobs.blacksmith)] {
+                println!(
+                    "{name} · {} running, {} queued",
+                    totals.running, totals.queued
+                );
+            }
+        }
+        if let Some(held) = snapshot.reservations {
+            println!(
+                "Reserved · {} local, {} GitHub, {} Blacksmith",
+                held.local, held.github, held.external
+            );
+        }
         if let Some(err) = snapshot.last_error {
             eprintln!("{err}");
         }

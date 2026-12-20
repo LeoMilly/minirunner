@@ -6,8 +6,32 @@ use thiserror::Error;
 use crate::config::{local_label, Provider, ProviderKind};
 use crate::github::{BillingUsage, GithubApi, GithubError};
 
+/// Remaining room before recent reservations. None means budget-only routing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capacity {
+    /// Time of the oldest queue scan, independent of heartbeat publication.
+    #[serde(default)]
+    pub sampled_at: Option<u64>,
+    pub github: Option<u32>,
+    pub blacksmith: Option<u32>,
+    pub retry_seconds: u32,
+    pub blacksmith_offline: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterPayload {
+    #[serde(default)]
+    pub capacity: Capacity,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub offline_timeout_sec: u64,
+    #[serde(default)]
+    pub org_variable: bool,
+    #[serde(default)]
+    pub blacksmith_budget_usd: u32,
+    #[serde(default)]
+    pub github_enabled: bool,
     #[serde(default)]
     pub billing_at: u64,
     #[serde(default)]
@@ -24,7 +48,18 @@ impl RouterPayload {
     }
 
     pub fn materially_eq(&self, other: &Self) -> bool {
-        self.billing_at == other.billing_at
+        // A fresh scan with unchanged counts can wait for the next heartbeat.
+        let capacity = Capacity {
+            sampled_at: other.capacity.sampled_at,
+            ..self.capacity
+        };
+        capacity == other.capacity
+            && self.offline == other.offline
+            && self.offline_timeout_sec == other.offline_timeout_sec
+            && self.org_variable == other.org_variable
+            && self.blacksmith_budget_usd == other.blacksmith_budget_usd
+            && self.github_enabled == other.github_enabled
+            && self.billing_at == other.billing_at
             && self.github_jobs == other.github_jobs
             && self.free_slots == other.free_slots
             && self.mac_label == other.mac_label
@@ -87,6 +122,7 @@ pub enum RouterError {
 
 #[derive(Debug, Clone)]
 pub struct PublishPlanner {
+    confirm_free_slots: bool,
     last_published: Option<RouterPayload>,
     last_success_unix: Option<u64>,
     heartbeat_interval_sec: u64,
@@ -94,8 +130,15 @@ pub struct PublishPlanner {
 }
 
 impl PublishPlanner {
+    pub fn for_router(config: &crate::config::RouterConfig) -> Self {
+        let mut planner = Self::new(config.heartbeat_interval_sec, config.push_on_change);
+        planner.confirm_free_slots = config.publish_state;
+        planner
+    }
+
     pub fn new(heartbeat_interval_sec: u64, push_on_change: bool) -> Self {
         Self {
+            confirm_free_slots: false,
             last_published: None,
             last_success_unix: None,
             heartbeat_interval_sec,
@@ -124,7 +167,16 @@ impl PublishPlanner {
             return Some(PublishReason::Change);
         }
         if let Some(last) = self.last_success_unix {
-            if now.saturating_sub(last) >= self.heartbeat_interval_sec {
+            // A slim probe waits 24s for evidence of life before using a free slot.
+            let interval = if self.confirm_free_slots && desired.free_slots > 0 {
+                10
+            } else if desired.capacity.github.is_some() || desired.capacity.blacksmith.is_some() {
+                // The client will not use a capped provider's sample after 60 s.
+                self.heartbeat_interval_sec.min(30)
+            } else {
+                self.heartbeat_interval_sec
+            };
+            if now.saturating_sub(last) >= interval {
                 return Some(if changed {
                     PublishReason::Change
                 } else {
@@ -166,13 +218,30 @@ pub fn decide_route(raw_json: Option<&str>, now: u64, offline_timeout_sec: u64) 
     let Ok(state) = serde_json::from_str::<RouterPayload>(raw) else {
         return RouteTarget::Fallback;
     };
-    if state.updated_at > now || now.saturating_sub(state.updated_at) > offline_timeout_sec {
-        return RouteTarget::Overflow;
+    if state.offline
+        || state.updated_at > now
+        || now.saturating_sub(state.updated_at) > offline_timeout_sec
+    {
+        return RouteTarget::Fallback;
     }
     if state.free_slots > 0 {
         RouteTarget::Mac
-    } else {
+    } else if state.github_enabled
+        && state.capacity.github.is_none_or(|slots| {
+            slots > 0
+                && state
+                    .capacity
+                    .sampled_at
+                    .is_some_and(|at| at > 0 && at <= state.updated_at && now - at <= 60)
+        })
+        && state.github_jobs > 0
+        && state.billing_at <= now
+        && now - state.billing_at <= 300
+        && crate::timeutil::year_month(now) == crate::timeutil::year_month(state.billing_at)
+    {
         RouteTarget::Overflow
+    } else {
+        RouteTarget::Fallback
     }
 }
 
@@ -243,7 +312,13 @@ impl<G: GithubApi> StatePublisher<G> {
         now: u64,
     ) -> Result<SyncRecord, RouterError> {
         let payload = RouterPayload {
+            capacity: Capacity::default(),
             billing_at: 0,
+            offline: true,
+            org_variable: false,
+            blacksmith_budget_usd: 0,
+            offline_timeout_sec: 300,
+            github_enabled: false,
             github_jobs: 0,
             free_slots: 0,
             mac_label: mac_label.to_string(),
@@ -266,7 +341,13 @@ mod tests {
 
     fn payload(slots: u32, overflow: &str, at: u64) -> RouterPayload {
         RouterPayload {
+            capacity: Capacity::default(),
             billing_at: 0,
+            offline: false,
+            org_variable: false,
+            blacksmith_budget_usd: 0,
+            offline_timeout_sec: 300,
+            github_enabled: false,
             github_jobs: 0,
             free_slots: slots,
             mac_label: "minirunner-linux".into(),
@@ -314,6 +395,30 @@ mod tests {
             reason: "endpoint unavailable".into(),
         };
         assert_eq!(select_overflow(&providers, &unknown).label, "ubuntu-latest");
+    }
+
+    #[test]
+    fn slim_refreshes_free_slots_within_the_probe_window() {
+        let mut cfg = Config::default().router;
+        cfg.publish_state = true;
+        let mut planner = PublishPlanner::for_router(&cfg);
+        let free = payload(1, "ubuntu-latest", 100);
+        planner.mark_published(free.clone(), 100);
+        assert_eq!(planner.plan(&free, 109, false, false), None);
+        assert_eq!(
+            planner.plan(&free, 110, false, false),
+            Some(PublishReason::Heartbeat)
+        );
+        let full = payload(0, "ubuntu-latest", 111);
+        planner.mark_published(full.clone(), 111);
+        assert_eq!(planner.plan(&full, 121, false, false), None);
+        let mut capped = full;
+        capped.capacity.github = Some(1);
+        planner.mark_published(capped.clone(), 111);
+        assert_eq!(
+            planner.plan(&capped, 141, false, false),
+            Some(PublishReason::Heartbeat)
+        );
     }
 
     #[test]
@@ -370,12 +475,38 @@ mod tests {
         assert_eq!(decide_route(Some(&fresh), 1_300, 300), RouteTarget::Mac);
         assert_eq!(
             decide_route(Some(&fresh), 1_301, 300),
-            RouteTarget::Overflow
+            RouteTarget::Fallback
         );
         let empty_slots = payload(0, "ubuntu-latest", 1_300).to_json();
         assert_eq!(
             decide_route(Some(&empty_slots), 1_300, 300),
+            RouteTarget::Fallback
+        );
+        let mut available = payload(0, "ubuntu-latest", 1_300);
+        available.github_enabled = true;
+        available.billing_at = 1_300;
+        available.github_jobs = 1;
+        assert_eq!(
+            decide_route(Some(&available.to_json()), 1_300, 300),
             RouteTarget::Overflow
+        );
+        available.capacity.github = Some(1);
+        for at in [None, Some(1_239), Some(1_301)] {
+            available.capacity.sampled_at = at;
+            assert_eq!(
+                decide_route(Some(&available.to_json()), 1_300, 300),
+                RouteTarget::Fallback
+            );
+        }
+        available.capacity.sampled_at = Some(1_240);
+        assert_eq!(
+            decide_route(Some(&available.to_json()), 1_300, 300),
+            RouteTarget::Overflow
+        );
+        available.github_jobs = 0;
+        assert_eq!(
+            decide_route(Some(&available.to_json()), 1_300, 300),
+            RouteTarget::Fallback
         );
         assert_eq!(decide_route(None, 1_300, 300), RouteTarget::Fallback);
         assert_eq!(

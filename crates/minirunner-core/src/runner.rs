@@ -163,6 +163,8 @@ pub struct Registration {
     pub scope: crate::config::Scope,
     pub target: String,
     pub runner_id: u64,
+    #[serde(default)]
+    pub organization: bool,
 }
 
 #[derive(Debug, Default)]
@@ -243,23 +245,63 @@ impl Default for CommandSpawner {
     }
 }
 
-pub fn resolve_tool(name: &str) -> String {
-    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        let path = std::path::Path::new(dir).join(name);
-        if path.is_file() {
-            return path.display().to_string();
+// Finder and launchd usually supply only system paths. Keep the same search
+// order for Docker itself and the helper programs it spawns on the host.
+fn tool_dirs(path: &std::ffi::OsStr, home: Option<PathBuf>, docker: bool) -> Vec<PathBuf> {
+    let mut dirs = std::env::split_paths(path)
+        .filter(|p| p.is_absolute())
+        .collect::<Vec<_>>();
+    dirs.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
+    if docker {
+        if let Some(home) = home.filter(|dir| dir.is_absolute()) {
+            dirs.push(home.join(".docker/bin"));
+            dirs.push(home.join("Applications/Docker.app/Contents/Resources/bin"));
         }
+        dirs.push("/Applications/Docker.app/Contents/Resources/bin".into());
     }
-    if name == "docker" {
-        let desktop = "/Applications/Docker.app/Contents/Resources/bin/docker";
-        if Path::new(desktop).is_file() {
-            return desktop.into();
-        }
-    }
-    name.to_string()
+    dirs.retain(|dir| std::env::join_paths([dir]).is_ok());
+    dirs
 }
 
-fn docker_args(runtime: LinuxRuntime, args: &[&str]) -> Vec<String> {
+fn search_dirs(docker: bool) -> Vec<PathBuf> {
+    tool_dirs(
+        &std::env::var_os("PATH").unwrap_or_default(),
+        std::env::var_os("HOME").map(PathBuf::from),
+        docker,
+    )
+}
+
+fn executable(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    dirs.iter().map(|dir| dir.join(name)).find(|file| {
+        file.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+pub fn resolve_tool(name: &str) -> String {
+    executable(&search_dirs(name == "docker"), name)
+        .map_or_else(|| name.into(), |file| file.display().to_string())
+}
+
+pub fn docker_helper_available(name: &str) -> bool {
+    executable(&search_dirs(true), name).is_some()
+}
+
+fn docker_with_dirs(program: &str, dirs: &[PathBuf]) -> Command {
+    let mut command = Command::new(program);
+    command.env(
+        "PATH",
+        std::env::join_paths(dirs).expect("validated search directories"),
+    );
+    command
+}
+
+pub fn docker_command(program: &str) -> Command {
+    docker_with_dirs(program, &search_dirs(true))
+}
+
+pub fn docker_args(runtime: LinuxRuntime, args: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(context) = runtime.docker_context() {
         out.push("--context".into());
@@ -287,14 +329,22 @@ impl Spawner for CommandSpawner {
                     args.push(context.into());
                 }
                 args.extend(docker_run_args(linux));
-                let output = Command::new(&self.docker_bin)
+                let output = docker_command(&self.docker_bin)
                     .args(&args)
                     .output()
                     .map_err(|err| RunnerError::Spawn(err.to_string()))?;
                 if !output.status.success() {
-                    return Err(RunnerError::Spawn(
-                        String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                    ));
+                    let error = String::from_utf8_lossy(&output.stderr);
+                    if error.contains("bind source path does not exist")
+                        || error.contains("Mounts denied")
+                    {
+                        return Err(RunnerError::Spawn(format!(
+                            "Share the work and cache directories with {} as writable mounts. {}",
+                            linux.runtime.as_str(),
+                            error.trim()
+                        )));
+                    }
+                    return Err(RunnerError::Spawn(error.trim().to_string()));
                 }
                 let handle = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if handle.is_empty() {
@@ -371,7 +421,7 @@ impl Spawner for CommandSpawner {
                     StopMode::Kill => vec![action, worker.handle.as_str()],
                 };
                 let name = &worker.handle;
-                let status = Command::new(&self.docker_bin)
+                let status = docker_command(&self.docker_bin)
                     .args(docker_args(worker.runtime, &args))
                     .status()
                     .map_err(|err| RunnerError::Spawn(err.to_string()))?;
@@ -440,7 +490,7 @@ impl Spawner for CommandSpawner {
         match worker.os {
             WorkerOs::Linux => {
                 let name = &worker.handle;
-                let output = Command::new(&self.docker_bin)
+                let output = docker_command(&self.docker_bin)
                     .args(docker_args(
                         worker.runtime,
                         &[
@@ -660,16 +710,17 @@ pub fn docker_run_args(plan: &LinuxLaunch) -> Vec<String> {
         "--label".into(),
         format!("com.minirunner.worker={}", plan.worker_id),
     ];
-    for (host, guest) in cache_mounts(&plan.cache_root) {
-        args.push("-v".into());
-        args.push(format!("{}:{}", host.display(), guest));
+    // All sources were created on the Mac. A missing source inside the VM must
+    // fail the launch. With -v Docker silently created a root-owned VM directory.
+    let mut mounts = cache_mounts(&plan.cache_root);
+    mounts.push((plan.work_dir.clone(), "/home/runner/_work".into()));
+    mounts.push((hook_dir(&plan.work_dir), "/opt/minirunner".into()));
+    for (host, guest) in mounts {
+        // Docker parses --mount as CSV, including for paths with commas or quotes.
+        let source = host.display().to_string().replace('"', "\"\"");
+        args.push("--mount".into());
+        args.push(format!("type=bind,\"source={source}\",target={guest}"));
     }
-    args.push("-v".into());
-    args.push(format!("{}:/home/runner/_work", plan.work_dir.display()));
-    args.extend([
-        "-v".into(),
-        format!("{}:/opt/minirunner", hook_dir(&plan.work_dir).display()),
-    ]);
     for (key, value) in hook_env(Path::new("/opt/minirunner")) {
         args.extend(["-e".into(), format!("{key}={value}")]);
     }
@@ -818,6 +869,14 @@ pub fn runner_labels(local: &str, os: WorkerOs) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/recovery.rs"]
+mod recovery;
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod smoke;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -847,6 +906,41 @@ mod tests {
             max_idle: 2,
             os_mode: OsMode::Linux,
         }
+    }
+
+    #[test]
+    fn gui_and_docker_share_the_helper_search_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".docker/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let helper = bin.join("docker-credential-fake");
+        std::fs::write(&helper, "fixture").unwrap();
+        let dirs = tool_dirs(
+            "/usr/bin:/bin:.".as_ref(),
+            Some(home.path().to_owned()),
+            true,
+        );
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
+        assert!(!dirs.contains(&PathBuf::from(".")));
+        assert!(executable(&dirs, "docker-credential-fake").is_none());
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            executable(&dirs, "docker-credential-fake"),
+            Some(helper.clone())
+        );
+        // Resolve, never run, the dummy helper in an isolated mock child.
+        let out = docker_with_dirs("/bin/sh", &dirs)
+            .args(["-c", "command -v docker-credential-fake"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            helper.to_str().unwrap()
+        );
+        let dirs = tool_dirs("/custom/bin:/usr/bin".as_ref(), None, true);
+        assert_eq!(dirs[0], Path::new("/custom/bin"));
     }
 
     #[test]
@@ -904,7 +998,9 @@ mod tests {
         assert!(args.contains(&"6g".into()));
         assert!(args.contains(&"NODE_OPTIONS=--max-old-space-size=4096".into()));
         assert!(args.contains(&"com.minirunner.runtime=colima".into()));
-        assert!(args.iter().any(|arg| arg.contains("/cache/pnpm:")));
+        assert_eq!(args.iter().filter(|arg| *arg == "--mount").count(), 9);
+        assert!(!args.iter().any(|arg| arg == "-v"));
+        assert!(args.iter().any(|arg| arg.contains("source=/cache/pnpm\"")));
         assert!(args.contains(&"--jitconfig".into()));
         assert!(!args.iter().any(|arg| arg == "--token"));
         let redacted = redacted_docker_args(&linux);
@@ -958,9 +1054,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Docker Desktop and the official runner image"]
+    #[ignore = "requires Colima or Docker Desktop and the official runner image"]
     fn docker_mounts_and_hooks() {
-        let temp = tempfile::tempdir().unwrap();
+        let (runtime, temp) = smoke::environment();
         let root = temp.path().canonicalize().unwrap();
         let mut w = worker("smoke", WorkerState::Idle, WorkerOs::Linux, 1);
         w.work_dir = root.join("_work");
@@ -971,7 +1067,7 @@ mod tests {
         }
         let plan = LinuxLaunch {
             worker_id: format!("smoke-{}", std::process::id()),
-            runtime: LinuxRuntime::Docker,
+            runtime,
             image: DEFAULT_RUNNER_IMAGE.into(),
             memory_gb: 1,
             node_max_old_space_mb: 512,
@@ -984,14 +1080,41 @@ mod tests {
         let mut args = docker_run_args(&plan);
         args.truncate(args.len() - 3);
         args[1] = "--network=none".into();
-        let out = Command::new(resolve_tool("docker"))
+        // An unavailable source must stop the launch, never create a new
+        // VM-only directory that hides the actual workspace from the host.
+        let missing = root.join("missing");
+        let mut invalid = args.clone();
+        let work_mount = invalid
+            .iter_mut()
+            .find(|arg| arg.ends_with("target=/home/runner/_work"))
+            .unwrap();
+        *work_mount = work_mount.replace(w.work_dir.to_str().unwrap(), missing.to_str().unwrap());
+        let rejected = docker_command(&resolve_tool("docker"))
+            .args(docker_args(runtime, &[]))
+            .args(invalid)
+            .arg("true")
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert!(!missing.exists());
+        let error = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            error.contains("bind source path does not exist") || error.contains("Mounts denied"),
+            "{error}"
+        );
+        let out = docker_command(&resolve_tool("docker"))
+            .args(docker_args(runtime, &[]))
             .args(args)
             .args([
                 "sh",
                 "-ec",
                 r#"test -x ./run.sh
 test "$HOME" = /home/runner
-touch _work/result "$HOME/.npm/cache"
+test "$(id -un)" = runner
+touch _work/result
+for path in "$HOME/.local/share/pnpm/store" "$HOME/.npm" "$HOME/.cache/yarn" /cache/next "$HOME/.cargo" "$HOME/go" "$HOME/.cache/pip"; do
+    touch "$path/cache"
+done
 GITHUB_JOB=smoke "$ACTIONS_RUNNER_HOOK_JOB_STARTED"
 "$ACTIONS_RUNNER_HOOK_JOB_COMPLETED""#,
             ])
@@ -1002,7 +1125,9 @@ GITHUB_JOB=smoke "$ACTIONS_RUNNER_HOOK_JOB_STARTED"
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(root.join("npm/cache").is_file());
+        for (host, _) in cache_mounts(&root) {
+            assert!(host.join("cache").is_file(), "{}", host.display());
+        }
         assert!(w.work_dir.join("result").is_file());
         assert_eq!(hook_status(&w), Some(("smoke".into(), true)));
     }

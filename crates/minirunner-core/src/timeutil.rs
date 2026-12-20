@@ -44,7 +44,7 @@ pub fn ymd_hms_to_unix(
     let mp = if month > 2 { month - 3 } else { month + 9 };
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy as u64;
-    let days = (era * 146_097 + doe as i64 - 719_468) as i64;
+    let days = era * 146_097 + doe as i64 - 719_468;
     if days < 0 {
         return None;
     }

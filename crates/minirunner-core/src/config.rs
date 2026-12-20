@@ -37,6 +37,12 @@ disk_hard_floor_gb = 12
 max_age_days = 14
 
 [router]
+enabled = false
+# Optional admission limits across the monitored repositories. Omit for budget only.
+# github_max_concurrent = 1
+# blacksmith_max_concurrent = 1
+retry_seconds = 0
+blacksmith_offline = false
 state_variable = "MINIRUNNER_STATE"
 push_on_change = true
 heartbeat_interval_sec = 120
@@ -67,7 +73,7 @@ const SECRET_KEYS: &[&str] = &[
     "pem",
 ];
 
-const HOSTED_LABELS: &[&str] = &[
+pub(crate) const HOSTED_LABELS: &[&str] = &[
     "ubuntu-latest",
     "ubuntu-22.04",
     "ubuntu-24.04",
@@ -184,6 +190,9 @@ impl ProviderKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct GithubConfig {
+    /// Nonempty selects the shared, demand-driven repository pool.
+    pub repositories: Vec<String>,
+    pub weights: std::collections::BTreeMap<String, u32>,
     pub scope: Scope,
     pub target: String,
     pub auth_mode: AuthMode,
@@ -191,6 +200,9 @@ pub struct GithubConfig {
     pub private_repos_only: bool,
     pub app_id: String,
     pub installation_id: String,
+    /// Non-secret random suffix. Empty keeps the original Keychain account.
+    pub key_slot: String,
+    pub app_billing: bool,
     /// Included Actions minutes used to turn the usage API into a percentage.
     pub included_minutes: u32,
 }
@@ -231,6 +243,16 @@ pub struct CacheConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RouterConfig {
+    pub mac_enabled: bool,
+    pub github_enabled: bool,
+    pub blacksmith_enabled: bool,
+    pub blacksmith_budget_usd: u32,
+    pub github_max_concurrent: Option<u32>,
+    pub blacksmith_max_concurrent: Option<u32>,
+    pub retry_seconds: u32,
+    pub blacksmith_offline: bool,
+    pub publish_state: bool,
+    pub enabled: bool,
     pub state_variable: String,
     pub push_on_change: bool,
     pub heartbeat_interval_sec: u64,
@@ -262,12 +284,16 @@ pub struct Config {
 impl Default for GithubConfig {
     fn default() -> Self {
         Self {
+            repositories: vec![],
+            weights: Default::default(),
             scope: Scope::Org,
             target: "your-org-or-repo".into(),
             auth_mode: AuthMode::GithubApp,
             private_repos_only: true,
             app_id: String::new(),
             installation_id: String::new(),
+            key_slot: String::new(),
+            app_billing: true,
             included_minutes: 2_000,
         }
     }
@@ -315,6 +341,16 @@ impl Default for CacheConfig {
 impl Default for RouterConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
+            mac_enabled: true,
+            github_enabled: true,
+            blacksmith_enabled: false,
+            blacksmith_budget_usd: 10,
+            github_max_concurrent: None,
+            blacksmith_max_concurrent: None,
+            retry_seconds: 0,
+            blacksmith_offline: false,
+            publish_state: false,
             state_variable: "MINIRUNNER_STATE".into(),
             push_on_change: true,
             heartbeat_interval_sec: 120,
@@ -436,6 +472,36 @@ impl Config {
             );
         }
         validate_target(self.github.scope, &self.github.target, &mut errors);
+        let repos = &self.github.repositories;
+        if !repos.is_empty() {
+            if self.github.scope != Scope::Repo
+                || self.github.target != repos[0]
+                || self.runners.os_mode != OsMode::Linux
+            {
+                errors.push(
+                    "Repository pools need Linux and the first repository as the repository target"
+                        .into(),
+                );
+            }
+            let mut names = std::collections::HashSet::new();
+            for repo in repos {
+                validate_target(Scope::Repo, repo, &mut errors);
+                if !names.insert(repo.to_ascii_lowercase())
+                    || !repo
+                        .split('/')
+                        .next()
+                        .unwrap()
+                        .eq_ignore_ascii_case(repos[0].split('/').next().unwrap())
+                {
+                    errors.push("Select unique private repositories from one GitHub owner".into());
+                }
+            }
+        }
+        for (repo, weight) in &self.github.weights {
+            if !repos.contains(repo) || !(1..=10).contains(weight) {
+                errors.push("Weights must be 1–10 and refer to selected repositories".into());
+            }
+        }
         if self.github.included_minutes == 0 {
             errors.push("github.included_minutes must be at least 1".into());
         }
@@ -454,6 +520,12 @@ impl Config {
             errors.push("github.installation_id must be numeric".into());
         }
 
+        if !self.github.key_slot.is_empty()
+            && (self.github.key_slot.len() != 32
+                || !self.github.key_slot.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            errors.push("Invalid App key reference".into());
+        }
         let runners = &self.runners;
         if !(1..=8).contains(&runners.max_concurrent) {
             errors.push("runners.max_concurrent must be between 1 and 8".into());
@@ -495,6 +567,9 @@ impl Config {
             }
         }
 
+        if self.router.blacksmith_budget_usd > 100000 {
+            errors.push("Monthly Blacksmith budget must be between $0 and $100000".into());
+        }
         let scaling = &self.scaling;
         if !(1..=3_600).contains(&scaling.poll_interval_sec) {
             errors.push("scaling.poll_interval_sec must be between 1 and 3600".into());
@@ -526,6 +601,19 @@ impl Config {
         }
 
         let router = &self.router;
+        if [
+            router.github_max_concurrent,
+            router.blacksmith_max_concurrent,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| n > 256)
+        {
+            errors.push("Provider limits must be 0–256, or blank for budget only".into());
+        }
+        if router.retry_seconds > 15 {
+            errors.push("Wait before assigning overflow must be 0–15 seconds".into());
+        }
         if !valid_variable_name(&router.state_variable) {
             errors.push(
                 "router.state_variable must be a GitHub Actions variable name (letters, digits, underscore)"
@@ -630,7 +718,20 @@ impl Config {
             }
         }
         let text = self.to_toml()?;
-        fs::write(path, text)?;
+        // Supervisor hot reload must see either the previous or the complete policy.
+        let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        use std::io::Write;
+        if let Err(err) = file
+            .write_all(text.as_bytes())
+            .and_then(|_| fs::rename(&temporary, path))
+        {
+            let _ = fs::remove_file(&temporary);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -857,103 +958,32 @@ pub fn route_yaml(config: &Config) -> String {
             provider.label
         ));
     }
-    let body = ROUTE_TEMPLATE
-        .replace(
-            "__TIMEOUT__",
-            &config.router.offline_timeout_sec.to_string(),
-        )
-        .replace("__MAC__", &local_label(&config.providers))
-        .replace("__FALLBACK__", &default_overflow_label(&config.providers))
-        .replace("__VAR__", &config.router.state_variable);
-    yaml.push_str(&body);
+    let (_, jobs) = include_str!("../../../examples/router-workflow.yml")
+        .split_once("\njobs:\n")
+        .expect("Router example has jobs");
+    yaml.push_str("jobs:\n");
+    yaml.push_str(&jobs.replace("minirunner-linux", &local_label(&config.providers)));
     yaml
 }
-
-const ROUTE_TEMPLATE: &str = r#"jobs:
-  route:
-    name: route
-    if: github.event.repository.private
-    runs-on: __MAC__
-    outputs:
-      runner: ${{ steps.pick.outputs.runner }}
-      matrix: ${{ steps.pick.outputs.matrix }}
-    steps:
-      - name: Private repositories only
-        run: |
-          if [ "${{ github.event.repository.private }}" != "true" ]; then
-            echo "MiniRunner refuses public repositories."
-            exit 1
-          fi
-      - name: Pick runner from __VAR__
-        id: pick
-        env:
-          MINIRUNNER_STATE: ${{ vars.__VAR__ }}
-          OFFLINE_TIMEOUT_SEC: "__TIMEOUT__"
-          MAC_LABEL: "__MAC__"
-          FALLBACK_LABEL: "__FALLBACK__"
-          JOB_COUNT: "1"
-          BLACKSMITH: ${{ vars.MINIRUNNER_BLACKSMITH }}
-          GITHUB_SLOTS: ${{ vars.MINIRUNNER_GITHUB_SLOTS }}
-        run: |
-          python3 - <<'PY'
-          import json, os, time
-          raw = os.environ.get("MINIRUNNER_STATE", "").strip()
-          timeout = int(os.environ.get("OFFLINE_TIMEOUT_SEC", "300"))
-          mac_default = os.environ.get("MAC_LABEL", "")
-          fallback = os.environ.get("FALLBACK_LABEL", "ubuntu-latest")
-          count = int(os.environ["JOB_COUNT"])
-          if not 1 <= count <= 256:
-              raise ValueError("JOB_COUNT must be between 1 and 256")
-          enabled = os.getenv("BLACKSMITH", "").strip().lower() == "true"
-          limit = int(os.getenv("GITHUB_SLOTS") or "1")
-          github = 0
-          if limit < 0:
-              raise ValueError("GITHUB_SLOTS cannot be negative")
-          local = 0
-          try:
-              state = json.loads(raw)
-              age = time.time() - int(state["updated_at"])
-              if 0 <= age <= timeout and state["mac_label"] == mac_default:
-                  if type(state["free_slots"]) is not int or state["free_slots"] < 0:
-                      raise ValueError("invalid local slot count")
-                  local = min(count, state["free_slots"])
-                  checked = int(state["billing_at"])
-                  now = time.time()
-                  if (0 <= now - checked <= 300 and time.gmtime(checked)[:2] == time.gmtime(now)[:2]
-                          and fallback in ("ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04")):
-                      if type(state["github_jobs"]) is int:
-                          github = min(limit, max(0, state["github_jobs"]))
-          except (KeyError, TypeError, ValueError, OverflowError):
-              pass
-          jobs = []
-          for index in range(count):
-              runner = mac_default
-              if local <= index < local + github:
-                  runner = fallback
-              elif enabled and index >= local + github:
-                  runner = "blacksmith-2vcpu-ubuntu-2404"
-              jobs.append({"shard": index, "runner": runner})
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-              print("runner=" + jobs[0]["runner"], file=handle)
-              print("matrix=" + json.dumps({"include": jobs}), file=handle)
-          PY
-  build:
-    name: build
-    needs: route
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.route.outputs.matrix) }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.runner == '__FALLBACK__' && 30 || 360 }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build
-        run: echo "Shard ${{ matrix.shard }} of ${{ strategy.job-total }} on $RUNNER_NAME"
-"#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_limits_round_trip_and_bound_the_slim_wait() {
+        let mut cfg = Config::default();
+        cfg.router.github_max_concurrent = Some(1);
+        cfg.router.blacksmith_max_concurrent = Some(0);
+        cfg.router.retry_seconds = 15;
+        cfg.validate().unwrap();
+        assert_eq!(Config::parse(&cfg.to_toml().unwrap()).unwrap(), cfg);
+        cfg.router.retry_seconds = 16;
+        assert!(cfg.validate().is_err());
+        cfg.router.retry_seconds = 0;
+        cfg.router.github_max_concurrent = Some(257);
+        assert!(cfg.validate().is_err());
+    }
 
     #[test]
     fn documented_example_matches_defaults_and_round_trips() {
@@ -1054,33 +1084,36 @@ mod tests {
     }
 
     #[test]
-    fn route_yaml_uses_current_labels_variable_and_timeout() {
+    fn pool_round_trip_checks_owner_and_weights() {
+        let mut cfg = Config::default();
+        cfg.github.scope = Scope::Repo;
+        cfg.github.target = "acme/web".into();
+        cfg.github.repositories = vec!["acme/web".into(), "acme/api".into()];
+        cfg.github.weights.insert("acme/web".into(), 2);
+        cfg.validate().unwrap();
+        assert!(!cfg.router.enabled);
+        assert_eq!(Config::parse(&cfg.to_toml().unwrap()).unwrap(), cfg);
+        for bad in ["other/web", "acme/WEB", "acme/../x"] {
+            cfg.github.repositories[1] = bad.into();
+            assert!(cfg.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn route_yaml_uses_slim_without_host_dependency() {
         let yaml = Config::default().route_yaml();
-        assert!(yaml.contains("vars.MINIRUNNER_STATE"));
-        assert!(yaml.contains("OFFLINE_TIMEOUT_SEC: \"300\""));
-        assert!(yaml.contains("minirunner-linux"));
-        assert!(yaml.contains("ubuntu-latest"));
-        assert_eq!(Config::default().providers.len(), 2);
+        assert!(yaml.contains("runs-on: ubuntu-slim"));
+        assert!(!yaml.contains("allocate:"));
+        assert!(yaml.contains("MINIRUNNER_LEDGER_TOKEN"));
         assert!(yaml.contains("github.event.repository.private"));
-        assert!(yaml.contains("name: route"));
-        assert!(yaml.contains("free_slots"));
-        assert!(!yaml.contains("overflow_label"));
         let example = include_str!("../../../examples/router-workflow.yml");
         assert_eq!(
             yaml.split_once("\njobs:").unwrap().1,
             example.split_once("\njobs:").unwrap().1
         );
-
         let mut config = Config::default();
-        config.router.state_variable = "CUSTOM_STATE".into();
-        config.router.offline_timeout_sec = 180;
-        config.providers[0].label = "minirunner-macos".into();
-        config.providers[1].label = "ubuntu-24.04".into();
-        let yaml = config.route_yaml();
-        assert!(yaml.contains("vars.CUSTOM_STATE"));
-        assert!(yaml.contains("OFFLINE_TIMEOUT_SEC: \"180\""));
-        assert!(yaml.contains("minirunner-macos"));
-        assert!(yaml.contains("ubuntu-24.04"));
+        config.providers[0].label = "my-linux".into();
+        assert!(config.route_yaml().contains("MAC_LABEL: \"my-linux\""));
     }
 
     #[test]
@@ -1090,8 +1123,10 @@ mod tests {
         assert!(!parsed.onboarding_completed);
         assert_eq!(parsed, Config::default());
 
-        let mut finished = Config::default();
-        finished.onboarding_completed = true;
+        let finished = Config {
+            onboarding_completed: true,
+            ..Default::default()
+        };
         let text = finished.to_toml().unwrap();
         assert!(text.contains("onboarding_completed = true"));
         let again = Config::parse(&text).unwrap();

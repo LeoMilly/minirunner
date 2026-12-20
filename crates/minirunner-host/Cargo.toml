@@ -9,4 +9,5 @@ description = "MiniRunner host services shared by the CLI and the UI: install, e
 [dependencies]
 minirunner-core = { path = "../minirunner-core" }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }

@@ -1,0 +1,72 @@
+# Optional local-only allocator for installations without state publication.
+# Never combine this budget mode with shared slim routing for the same owner.
+name: Local allocation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  route:
+    if: github.event.repository.private
+    runs-on: minirunner-linux
+    permissions: {}
+    timeout-minutes: 2
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - name: Request capacity from MiniRunner
+        id: pick
+        env:
+          MAC_LABEL: "minirunner-linux"
+          JOB_COUNT: "1"
+        run: |
+          python3 - <<'PY'
+          import json, os, time
+          from pathlib import Path
+
+          count = int(os.environ["JOB_COUNT"])
+          if not 1 <= count <= 256:
+              raise ValueError("JOB_COUNT must be between 1 and 256")
+          mac = os.environ["MAC_LABEL"]
+          jobs = [{"shard": i, "runner": mac} for i in range(count)]
+          root = Path("/opt/minirunner")
+          if root.is_dir():
+              request = root / "route-request.tmp"
+              request.write_text(str(count))
+              request.replace(root / "route-request")
+              answer = root / "allocation.json"
+              for _ in range(90):
+                  if answer.is_file():
+                      a = json.loads(answer.read_text())
+                      sizes = [a["local"], a["github"], a["external"]]
+                      if (a["count"] != count or any(type(x) is not int or x < 0 for x in sizes)
+                              or sum(sizes) > count):
+                          raise ValueError("Invalid allocation")
+                      local, github, external = sizes
+                      if github and a["hosted"] not in ("ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04"):
+                          raise ValueError("Unsupported GitHub runner")
+                      for i in range(local, local + github):
+                          jobs[i]["runner"] = a["hosted"]
+                      for i in range(local + github, sum(sizes)):
+                          jobs[i]["runner"] = "blacksmith-2vcpu-ubuntu-2404"
+                      break
+                  time.sleep(1)
+              else:
+                  print("::warning::MiniRunner did not respond. Queueing locally.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              print("runner=" + jobs[0]["runner"], file=handle)
+              print("matrix=" + json.dumps({"include": jobs}), file=handle)
+          PY
+  build:
+    name: build
+    needs: route
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.route.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'minirunner-linux' && 360 || 30 }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: echo "Shard ${{ matrix.shard }} of ${{ strategy.job-total }} on $RUNNER_NAME"

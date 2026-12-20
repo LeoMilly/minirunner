@@ -56,8 +56,17 @@ impl Fleet {
         if !matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
             return None;
         }
-        let snapshot: Snapshot =
+        let mut snapshot: Snapshot =
             serde_json::from_slice(&fs::read(self.work_root.join("snapshot.json")).ok()?).ok()?;
+        let now = crate::timeutil::now_unix();
+        if snapshot
+            .queue_sampled_at
+            .and_then(|t| now.checked_sub(t))
+            .is_none_or(|age| age > 60)
+        {
+            snapshot.hosted_jobs = None;
+            snapshot.local_queued = None;
+        }
         Some(snapshot)
     }
 
@@ -118,20 +127,67 @@ impl Fleet {
 pub async fn cycle<T: HttpTransport>(
     fleet: &Mutex<Fleet>,
     config: &Config,
-    client: Result<GithubClient<T>, String>,
+    mut client: Result<GithubClient<T>, String>,
     sample: Sample,
 ) -> Result<Option<(RouterPayload, PublishReason)>, String> {
     let lock = || fleet.lock().map_err(|e| e.to_string());
     let workers = lock()?.workers.clone();
     let mut events = Vec::new();
     let mut errors = Vec::new();
+    let repos = &config.github.repositories;
+    let pooled = !repos.is_empty();
+    let scan_single = config.github.scope == crate::config::Scope::Repo && config.router.enabled;
+    if (pooled || scan_single) && config.onboarding_completed {
+        if let Ok(api) = &mut client {
+            let scan = {
+                let mut e = lock()?;
+                if e.draining || e.manual_pause {
+                    None
+                } else if !pooled {
+                    Some(config.github.target.clone())
+                } else {
+                    Some(e.pool.scan(repos))
+                }
+            };
+            if let Some(repo) = scan {
+                api.target(&repo);
+                let mut labels = runner_labels(&config.local_label(), WorkerOs::Linux);
+                if config.runners.container_platform == "linux/amd64" {
+                    labels[2] = "X64".into();
+                }
+                let sampled_at = crate::timeutil::now_unix();
+                let observed = match tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    api.queue_sample(&labels),
+                )
+                .await
+                {
+                    Ok(Ok(sample)) => Some(sample),
+                    Ok(Err(err)) => {
+                        errors.push(format!("{repo}: {err}"));
+                        None
+                    }
+                    Err(_) => {
+                        errors.push(format!("{repo}: queue scan timed out"));
+                        None
+                    }
+                };
+                lock()?.pool.observe(repo, observed, sampled_at);
+            }
+        } else {
+            lock()?.pool.invalidate();
+        }
+    }
     for w in &workers {
         let Some(reg) = &w.registration else { continue };
-        if reg.scope != config.github.scope || reg.target != config.github.target {
+        if reg.scope != config.github.scope
+            || (reg.target != config.github.target && !repos.contains(&reg.target))
+        {
             return Err("Drain runners before changing the GitHub target".into());
         }
         let mut busy = None;
-        if let Ok(api) = &client {
+        if let Ok(api) = &mut client {
+            api.target(&reg.target);
             if matches!(w.state, WorkerState::Idle | WorkerState::Pending)
                 && hook_status(w).is_none()
             {
@@ -149,6 +205,18 @@ pub async fn cycle<T: HttpTransport>(
         if engine.config() != config {
             return Ok(None);
         }
+        if pooled {
+            for w in &workers {
+                if events
+                    .iter()
+                    .any(|ev| matches!(ev,JobEvent::Start{worker_id,..} if worker_id==&w.id))
+                {
+                    if let Some(reg) = &w.registration {
+                        engine.pool.suppress(&reg.target);
+                    }
+                }
+            }
+        }
         let result = engine.tick(TickInput {
             now,
             sample,
@@ -160,7 +228,39 @@ pub async fn cycle<T: HttpTransport>(
     errors.extend(outcome.errors);
     for w in &workers {
         if !lock()?.workers.iter().any(|live| live.id == w.id) {
-            let root = lock()?.work_root.join(&w.id);
+            let dir = lock()?.work_root.clone();
+            if pooled {
+                if let Some(reg) = &w.registration {
+                    if w.job_started_unix.is_some() || hook_status(w).is_some() {
+                        let stamp = |name: &str| {
+                            fs::symlink_metadata(
+                                w.work_dir
+                                    .with_file_name("hooks")
+                                    .join("claimed")
+                                    .join(name),
+                            )
+                            .ok()?
+                            .modified()
+                            .ok()?
+                            .duration_since(UNIX_EPOCH)
+                            .ok()
+                            .map(|d| d.as_secs().clamp(w.started_unix.min(now), now))
+                        };
+                        let start = stamp("job")
+                            .or(w.job_started_unix)
+                            .unwrap_or(w.started_unix);
+                        let end = stamp("finished").unwrap_or(now);
+                        if let Err(e) = lock()?.pool.record(
+                            &dir,
+                            &reg.target,
+                            Some((&w.id, end.saturating_sub(start))),
+                        ) {
+                            errors.push(e.to_string());
+                        }
+                    }
+                }
+            }
+            let root = dir.join(&w.id);
             if let Err(e) = fs::remove_dir_all(root) {
                 errors.push(e.to_string());
             }
@@ -172,20 +272,50 @@ pub async fn cycle<T: HttpTransport>(
     if config.onboarding_completed {
         match client {
             Err(e) => errors.push(e),
-            Ok(api) => {
+            Ok(mut api) => {
+                let dir = lock()?.work_root.clone();
+                for repo in repos {
+                    if let Err(e) = lock()?.pool.record(&dir, repo, None) {
+                        errors.push(e.to_string());
+                    }
+                }
                 for w in workers {
                     if !lock()?.workers.iter().any(|live| live.id == w.id) {
                         if let Some(reg) = w.registration {
+                            api.target(&reg.target);
                             if let Err(e) = api.unregister(reg.runner_id).await {
                                 errors.push(e.to_string());
                             }
                         }
                     }
                 }
-                for os in outcome.requested {
-                    if let Err(e) = register(fleet, config, &api, os).await {
-                        errors.push(e);
-                        break;
+                let requests = if pooled {
+                    let available = outcome
+                        .directive
+                        .max_concurrent()
+                        .saturating_sub(lock()?.workers.len() as u32);
+                    vec![WorkerOs::Linux; available as usize]
+                } else {
+                    outcome.requested
+                };
+                for os in requests {
+                    let target = if pooled {
+                        let mut e = lock()?;
+                        let workers = e.workers.clone();
+                        let Some(repo) = e.pool.choose(&config.github, &workers, now) else {
+                            break;
+                        };
+                        repo
+                    } else {
+                        config.github.target.clone()
+                    };
+                    api.target(&target);
+                    if let Err(e) = register(fleet, config, &api, os, &target).await {
+                        errors.push(format!("{target}: {e}"));
+                        if !pooled {
+                            break;
+                        }
+                        lock()?.pool.suppress(&target);
                     }
                 }
             }
@@ -197,14 +327,27 @@ pub async fn cycle<T: HttpTransport>(
     } else {
         Some(errors.join("; "))
     };
-    if engine.manual_pause || engine.draining {
-        if outcome
+    if pooled {
+        let payload = engine.build_payload(
+            now,
+            outcome.directive.accept_jobs() && !engine.manual_pause && !engine.draining,
+        );
+        engine.last_payload = payload.clone();
+        if !config.router.enabled {
+            return Ok(None);
+        }
+        return Ok(engine
+            .planner
+            .plan(&payload, now, engine.force_sync, false)
+            .map(|reason| (payload, reason)));
+    }
+    if (engine.manual_pause || engine.draining)
+        && outcome
             .publish
             .as_ref()
             .is_some_and(|(payload, _)| payload.free_slots > 0)
-        {
-            return Ok(Some(engine.sync_payload(crate::timeutil::now_unix())));
-        }
+    {
+        return Ok(Some(engine.sync_payload(crate::timeutil::now_unix())));
     }
     Ok(outcome.publish)
 }
@@ -214,12 +357,13 @@ async fn register<T: HttpTransport>(
     config: &Config,
     api: &GithubClient<T>,
     os: WorkerOs,
+    target: &str,
 ) -> Result<(), String> {
     let lock = || fleet.lock().map_err(|e| e.to_string());
     if os == WorkerOs::Macos && !lock()?.runner_script.is_file() {
         return Err("Install the macOS actions-runner distribution first".into());
     }
-    let group = api.private_group().await.map_err(|e| e.to_string())?;
+    let (group, organization) = api.private_target().await.map_err(|e| e.to_string())?;
     let name = format!(
         "mr-{}-{}",
         std::process::id(),
@@ -245,8 +389,9 @@ async fn register<T: HttpTransport>(
     let runner_id = jit.runner_id.ok_or("missing runner id")?;
     let reg = Registration {
         scope: config.github.scope,
-        target: config.github.target.clone(),
+        target: target.to_owned(),
         runner_id,
+        organization,
     };
     let result = {
         let mut engine = lock()?;
@@ -321,6 +466,149 @@ mod tests {
             GithubEndpoint::new(Scope::Repo, "test/private"),
             2000.,
         ))
+    }
+
+    struct QueueApi;
+    #[async_trait::async_trait]
+    impl HttpTransport for QueueApi {
+        async fn send(&self, req: HttpRequest) -> Result<HttpResponse, GithubError> {
+            let repo = if req.url.contains("/test/one") {
+                "one"
+            } else {
+                "two"
+            };
+            let data = if req.url.contains("status=queued") {
+                serde_json::json!({"workflow_runs":[{"id":33}]})
+            } else if req.url.contains("status=in_progress") {
+                serde_json::json!({"workflow_runs":[]})
+            } else if req.url.contains("/runs/33/jobs") {
+                serde_json::json!({"jobs":[
+                    {"id":1,"status":"queued","labels":["minirunner-linux","ARM64"]},
+                    {"id":2,"status":"queued","labels":["minirunner-linux","X64"]},
+                    {"id":3,"status":"queued","labels":["ubuntu-latest"]},
+                    {"id":4,"status":"in_progress","labels":["minirunner-linux"]},
+                    {"id":5,"status":"in_progress","labels":["ubuntu-latest"]},
+                    {"id":6,"status":"queued","labels":["blacksmith-2vcpu-ubuntu-2404"]},
+                    {"id":7,"status":"in_progress","labels":["blacksmith-2vcpu-ubuntu-2404"]},
+                    {"id":8,"status":"completed","labels":["ubuntu-latest"]},
+                    {"id":9,"status":"in_progress","labels":["self-hosted","ubuntu-latest"]}
+                ]})
+            } else if req.url.ends_with("/generate-jitconfig") {
+                let request: serde_json::Value = serde_json::from_str(&req.body.unwrap()).unwrap();
+                serde_json::json!({"encoded_jit_config":"mock","runner":{"id":if repo=="one"{1}else{2},"name":request["name"]}})
+            } else if req.url.contains("/actions/runners/") {
+                assert!(req.url.ends_with(if repo == "one" { "/1" } else { "/2" }));
+                serde_json::json!({"status":"offline"})
+            } else {
+                assert!(req.url.ends_with(&format!("/repos/test/{repo}")));
+                serde_json::json!({"private":true,"visibility":"private"})
+            };
+            Ok(HttpResponse {
+                status: 200,
+                body: data.to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_limits_require_complete_fresh_samples() {
+        let api = GithubClient::new(
+            QueueApi,
+            GithubEndpoint::new(Scope::Repo, "test/one"),
+            2000.,
+        );
+        let labels = runner_labels("minirunner-linux", WorkerOs::Linux);
+        let mut cfg = Config::default();
+        cfg.github.scope = Scope::Repo;
+        cfg.github.target = "test/one".into();
+        cfg.github.repositories = vec![cfg.github.target.clone(), "test/two".into()];
+        cfg.router.github_max_concurrent = Some(5);
+        cfg.router.blacksmith_max_concurrent = Some(4);
+        let root = tempfile::tempdir().unwrap();
+        let mut fleet = Fleet::new(
+            cfg,
+            CommandSpawner::default(),
+            OnDemandJit,
+            root.path().to_owned(),
+        )
+        .unwrap();
+        let sample = api.queue_sample(&labels).await.unwrap();
+        assert_eq!(sample.local, 1);
+        let jobs = sample.hosted.unwrap();
+        assert_eq!((jobs.github.queued, jobs.github.running), (1, 1));
+        assert_eq!((jobs.blacksmith.queued, jobs.blacksmith.running), (1, 1));
+        fleet.pool.observe("test/one".into(), Some(sample), 10);
+        assert_eq!(fleet.capacity(10).github, Some(0));
+        fleet.pool.observe(
+            "test/two".into(),
+            Some(api.queue_sample(&labels).await.unwrap()),
+            20,
+        );
+        assert_eq!(fleet.capacity(20).github, Some(1));
+        assert_eq!(fleet.capacity(20).sampled_at, Some(10));
+        fleet.now_hint = 20;
+        let snap = fleet.snapshot();
+        assert_eq!(snap.local_queued, Some(2));
+        assert_eq!(snap.queue_sampled_at, Some(10));
+        assert_eq!(fleet.capacity(20).blacksmith, Some(0));
+        assert_eq!(fleet.capacity(71).github, Some(0));
+        fleet.pool.observe("test/one".into(), None, 21);
+        assert_eq!(fleet.capacity(21).github, Some(0));
+        fleet.config.router.github_max_concurrent = None;
+        assert_eq!(fleet.capacity(21).github, None);
+    }
+
+    #[tokio::test]
+    async fn demand_is_scoped_deduplicated_and_shares_one_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut cfg = Config::default();
+        cfg.github.scope = Scope::Repo;
+        cfg.github.target = "test/one".into();
+        cfg.github.repositories = vec![cfg.github.target.clone(), "test/two".into()];
+        cfg.onboarding_completed = true;
+        cfg.cache.root_dir = root.join("cache").display().to_string();
+        let docker = root.join("docker");
+        fs::write(&docker,"#!/bin/sh\ncase \"$*\" in *'container ls'*) echo running;; *) echo container-id;; esac\n").unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+        let fleet = Mutex::new(
+            Fleet::new(
+                cfg.clone(),
+                CommandSpawner {
+                    docker_bin: docker.display().to_string(),
+                },
+                OnDemandJit,
+                root.join("work"),
+            )
+            .unwrap(),
+        );
+        let _lock = fleet.lock().unwrap().acquire().unwrap();
+        for i in 1..=4 {
+            let api = GithubClient::new(
+                QueueApi,
+                GithubEndpoint::new(Scope::Repo, "test/one"),
+                2000.,
+            );
+            assert!(cycle(&fleet, &cfg, Ok(api), Sample::healthy(i))
+                .await
+                .unwrap()
+                .is_none());
+            let engine = fleet.lock().unwrap();
+            assert!(engine.last_error.is_none(), "{:?}", engine.last_error);
+            assert_eq!(engine.workers.len(), i.min(2) as usize);
+            assert_eq!(engine.snapshot().free_slots, 2 - i.min(2) as u32);
+        }
+        let engine = fleet.lock().unwrap();
+        assert_eq!(
+            engine.workers[0].registration.as_ref().unwrap().target,
+            "test/one"
+        );
+        assert_eq!(
+            engine.workers[1].registration.as_ref().unwrap().target,
+            "test/two"
+        );
+        let paths = engine.active_cache_paths();
+        assert_ne!(paths[0], paths[1]);
     }
 
     #[tokio::test]

@@ -8,72 +8,185 @@ on:
 # Set JOB_COUNT for independent shards. Blacksmith requires explicit opt-in.
 jobs:
   route:
-    name: route
     if: github.event.repository.private
-    runs-on: minirunner-linux
+    runs-on: ubuntu-slim
+    timeout-minutes: 1
+    permissions: {}
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
       matrix: ${{ steps.pick.outputs.matrix }}
     steps:
-      - name: Private repositories only
-        run: |
-          if [ "${{ github.event.repository.private }}" != "true" ]; then
-            echo "MiniRunner refuses public repositories."
-            exit 1
-          fi
-      - name: Pick runner from MINIRUNNER_STATE
-        id: pick
+      - id: pick
+        uses: actions/github-script@v8
         env:
-          MINIRUNNER_STATE: ${{ vars.MINIRUNNER_STATE }}
-          OFFLINE_TIMEOUT_SEC: "300"
           MAC_LABEL: "minirunner-linux"
-          FALLBACK_LABEL: "ubuntu-latest"
           JOB_COUNT: "1"
-          BLACKSMITH: ${{ vars.MINIRUNNER_BLACKSMITH }}
-          GITHUB_SLOTS: ${{ vars.MINIRUNNER_GITHUB_SLOTS }}
-        run: |
-          python3 - <<'PY'
-          import json, os, time
-          raw = os.environ.get("MINIRUNNER_STATE", "").strip()
-          timeout = int(os.environ.get("OFFLINE_TIMEOUT_SEC", "300"))
-          mac_default = os.environ.get("MAC_LABEL", "")
-          fallback = os.environ.get("FALLBACK_LABEL", "ubuntu-latest")
-          count = int(os.environ["JOB_COUNT"])
-          if not 1 <= count <= 256:
-              raise ValueError("JOB_COUNT must be between 1 and 256")
-          enabled = os.getenv("BLACKSMITH", "").strip().lower() == "true"
-          limit = int(os.getenv("GITHUB_SLOTS") or "1")
-          github = 0
-          if limit < 0:
-              raise ValueError("GITHUB_SLOTS cannot be negative")
-          local = 0
-          try:
-              state = json.loads(raw)
-              age = time.time() - int(state["updated_at"])
-              if 0 <= age <= timeout and state["mac_label"] == mac_default:
-                  if type(state["free_slots"]) is not int or state["free_slots"] < 0:
-                      raise ValueError("invalid local slot count")
-                  local = min(count, state["free_slots"])
-                  checked = int(state["billing_at"])
-                  now = time.time()
-                  if (0 <= now - checked <= 300 and time.gmtime(checked)[:2] == time.gmtime(now)[:2]
-                          and fallback in ("ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04")):
-                      if type(state["github_jobs"]) is int:
-                          github = min(limit, max(0, state["github_jobs"]))
-          except (KeyError, TypeError, ValueError, OverflowError):
-              pass
-          jobs = []
-          for index in range(count):
-              runner = mac_default
-              if local <= index < local + github:
-                  runner = fallback
-              elif enabled and index >= local + github:
-                  runner = "blacksmith-2vcpu-ubuntu-2404"
-              jobs.append({"shard": index, "runner": runner})
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-              print("runner=" + jobs[0]["runner"], file=handle)
-              print("matrix=" + json.dumps({"include": jobs}), file=handle)
-          PY
+          OFFLINE: ${{ vars.MINIRUNNER_OFFLINE_FALLBACK }}
+          OFFLINE_PAID: ${{ vars.MINIRUNNER_OFFLINE_BLACKSMITH }}
+          STATE: ${{ vars.MINIRUNNER_STATE }}
+          LEDGER_TOKEN: ${{ secrets.MINIRUNNER_LEDGER_TOKEN }}
+          BILLING_TOKEN: ${{ secrets.MINIRUNNER_BILLING_TOKEN }}
+        with:
+          script: |
+            const { MAC_LABEL: mac, JOB_COUNT, OFFLINE, STATE, BILLING_TOKEN, LEDGER_TOKEN } = process.env
+            const count = Number(JOB_COUNT)
+            if (!Number.isInteger(count) || count < 1 || count > 256) throw Error('Invalid job count')
+            const include = Array.from({length: count}, (_, shard) => ({shard, runner: mac}))
+            const started = Date.now()
+            const period = new Date(started).toISOString().slice(0, 7)
+            const seconds = () => Math.floor(Date.now() / 1000)
+            async function request(url, token, options = {}) {
+              const remaining = 45000 - (Date.now() - started)
+              if (!token || remaining <= 0) throw Error()
+              return fetch(url, {...options, redirect: 'error', signal: AbortSignal.timeout(Math.min(remaining, 4000)),
+                headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', 'Cache-Control': 'no-cache'}})
+            }
+            async function read(url, token) {
+              const response = await request(url, token)
+              if (!response.ok) throw Error()
+              return response.json()
+            }
+            async function credit(owner, org) {
+              const kind = org ? 'organizations' : 'users'
+              const query = 'year=' + period.slice(0, 4) + '&month=' + Number(period.slice(5))
+              const url = 'https://api.github.com/' + kind + '/' + owner + '/settings/billing/usage/summary?' + query
+              const {usageItems} = await read(url, BILLING_TOKEN)
+              if (!Array.isArray(usageItems)) throw Error()
+              let gross = 0
+              for (const item of usageItems) {
+                if (typeof item.product !== 'string' || !item.product.trim()) throw Error()
+                if (!/action|sandbox/i.test(item.product) && !/action|sandbox/i.test(item.sku)) continue
+                if (!Number.isFinite(item.grossAmount) || item.grossAmount < 0 || item.netAmount !== 0) throw Error()
+                gross += item.grossAmount
+              }
+              // Mills. Hold 100 future slim minutes plus this route. Budget 31 minutes per build.
+              return Math.max(0, Math.floor((12000 - 101 * 2 - Math.ceil(gross * 1000)) / (31 * 6)))
+            }
+            // One private ledger per owner. Never create/reset a missing file, even on 404.
+            // A successful update with the previously read blob SHA is the reservation.
+            async function reserve(owner, limits) {
+              const url = 'https://api.github.com/repos/' + owner + '/minirunner-ledger/contents/reservations.json'
+              const month = period
+              for (let attempt = 0; attempt < 4; attempt++) {
+                const file = await read(url, LEDGER_TOKEN)
+                if (!file.sha || file.encoding !== 'base64') throw Error()
+                const db = JSON.parse(Buffer.from(file.content, 'base64').toString())
+                const valid = n => Number.isSafeInteger(n) && n >= 0
+                if (db.version !== 1 || !/^\d{4}-(0[1-9]|1[0-2])$/.test(db.month)
+                    || db.month > month || !valid(db.github) || !valid(db.external)
+                    || !Array.isArray(db.holds) || !db.holds.every(h => valid(h.until) && valid(h.count)
+                      && valid(h.github ?? 0) && valid(h.external ?? 0))) throw Error()
+                if (db.month < month) {
+                  db.month = month
+                  db.github = db.external = 0
+                }
+                const now = Math.floor(Date.now() / 1000)
+                db.holds = db.holds.filter(h => h.until > now)
+                const room = (slots, key) => slots == null ? count :
+                  Math.max(0, slots - db.holds.reduce((sum, h) => sum + (h[key] ?? 0), 0))
+                const local = Math.min(count, room(limits.local, 'count'))
+                const hosted = Math.min(count - local, Math.max(0, limits.hosted - db.github), room(limits.githubSlots, 'github'))
+                const external = Math.min(count - local - hosted, Math.max(0, limits.external - db.external), room(limits.externalSlots, 'external'))
+                if (local + hosted + external < count && Date.now() < limits.waitUntil) return 'retry'
+                if (!local && !hosted && !external) return
+                db.holds.push({until: now + 120, count: local, github: hosted, external})
+                db.github += hosted
+                db.external += external
+                if (new Date().toISOString().slice(0, 7) !== month) throw Error()
+                const res = await request(url, LEDGER_TOKEN, {
+                  method: 'PUT', body: JSON.stringify({sha: file.sha, message: 'Reserve MiniRunner capacity [skip ci]',
+                    content: Buffer.from(JSON.stringify(db)).toString('base64')})
+                })
+                if (res.status === 409) continue
+                if (res.status !== 200 || new Date().toISOString().slice(0, 7) !== month) throw Error()
+                for (let i = local; i < local + hosted; i++) include[i].runner = limits.label
+                for (let i = local + hosted; i < local + hosted + external; i++)
+                  include[i].runner = 'blacksmith-2vcpu-ubuntu-2404'
+                return
+              }
+              throw Error()
+            }
+            function validate(state) {
+              if (state.mac_label !== mac || !Number.isSafeInteger(state.updated_at) || state.updated_at <= 0
+                  || state.updated_at > seconds() || typeof state.offline !== 'boolean'
+                  || !Number.isSafeInteger(state.free_slots) || state.free_slots < 0
+                  || !Number.isSafeInteger(state.offline_timeout_sec) || state.offline_timeout_sec < 30
+                  || state.offline_timeout_sec > 3600) throw Error()
+              const cap = state.capacity
+              if (cap !== undefined && (!cap || ![cap.github, cap.blacksmith].every(n =>
+                  n === null || (Number.isInteger(n) && n >= 0 && n <= 256))
+                  || (cap.sampled_at != null && (!Number.isSafeInteger(cap.sampled_at)
+                    || cap.sampled_at <= 0 || cap.sampled_at > state.updated_at))
+                  || !Number.isInteger(cap.retry_seconds) || cap.retry_seconds < 0 || cap.retry_seconds > 15
+                  || typeof cap.blacksmith_offline !== 'boolean')) throw Error()
+              return state
+            }
+            async function pick() {
+              const repo = context.payload.repository
+              const owner = repo.owner.login
+              const org = repo.owner.type === 'Organization' ||
+                (!repo.owner.type && context.payload.organization?.login === owner)
+              if (!/^[a-zA-Z0-9-]+$/.test(owner) || !/^[a-zA-Z0-9_.-]+$/.test(repo.name) || !LEDGER_TOKEN) throw Error()
+              let state = validate(JSON.parse(STATE))
+              const scope = state.org_variable ? 'orgs/' + owner : 'repos/' + owner + '/' + repo.name
+              const url = 'https://api.github.com/' + scope + '/actions/variables/MINIRUNNER_STATE'
+              const refresh = async () => validate(JSON.parse((await read(url, BILLING_TOKEN)).value))
+              const fresh = () => !state.offline && seconds() - state.updated_at <= state.offline_timeout_sec
+              let live = fresh()
+              // A cached free slot cannot prove the Mac survived until this run.
+              // Never queue an intermediate self-hosted job. Wait only on slim.
+              if (live && state.free_slots && OFFLINE === 'true') {
+                live = false
+                while (Date.now() - started < 24000) {
+                  state = await refresh()
+                  if (!fresh()) break
+                  if (!state.free_slots || state.updated_at > Math.floor(started / 1000)) {
+                    live = true
+                    break
+                  }
+                  await new Promise(resolve => setTimeout(resolve, 3000))
+                }
+              }
+              // Reconsider the whole matrix before committing any reservation.
+              // GitHub fixes runs-on once the job is submitted.
+              const waitUntil = Math.min(started + 33000, Date.now() + (state.capacity?.retry_seconds ?? 0) * 1000)
+              while (true) {
+                if (!live && OFFLINE !== 'true') return
+                const local = live ? state.free_slots : 0
+                const label = state.overflow_label
+                let hosted = 0
+                let verified = state.github_enabled === false
+                if (state.github_enabled === true && ['ubuntu-latest','ubuntu-22.04','ubuntu-24.04'].includes(label)) {
+                  try {
+                    hosted = await credit(owner, org)
+                    verified = true
+                  } catch {
+                    core.warning('Cannot verify GitHub credit. Queueing overflow locally.')
+                  }
+                }
+                const usd = state.blacksmith_budget_usd
+                const cap = state.capacity
+                const paidOffline = cap?.blacksmith_offline === true && process.env.OFFLINE_PAID === 'true'
+                  && seconds() - state.updated_at <= 3600
+                const external = verified && org && (live || paidOffline) && Number.isSafeInteger(usd) && usd > 0 && usd <= 100000
+                  ? Math.floor(usd * 1000 / 124) : 0
+                const recent = live && cap?.sampled_at != null && seconds() - cap.sampled_at <= 60
+                const slots = n => n == null || recent ? n : 0
+                const deadline = live && BILLING_TOKEN ? waitUntil : 0
+                if (!local && !hosted && !external && Date.now() >= deadline) return
+                const result = await reserve(owner, {local, hosted, external, label, waitUntil:deadline,
+                  githubSlots:slots(cap?.github), externalSlots:slots(cap?.blacksmith)})
+                if (result !== 'retry') return
+                await new Promise(resolve => setTimeout(resolve, Math.min(3000, deadline - Date.now())))
+                state = await refresh()
+                live = fresh() && (OFFLINE !== 'true' || !state.free_slots || state.updated_at > Math.floor(started / 1000))
+              }
+            }
+            try { await pick() } catch {
+              core.warning('State or reservation unconfirmed. Queueing locally.')
+            }
+            core.setOutput('runner', include[0].runner)
+            core.setOutput('matrix', JSON.stringify({include}))
   build:
     name: build
     needs: route
@@ -81,7 +194,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.route.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.runner == 'ubuntu-latest' && 30 || 360 }}
+    timeout-minutes: ${{ matrix.runner == 'minirunner-linux' && 360 || 30 }}
     steps:
       - uses: actions/checkout@v4
       - name: Build

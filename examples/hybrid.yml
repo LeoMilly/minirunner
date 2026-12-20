@@ -1,0 +1,26 @@
+name: Hybrid CI
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  route:
+    if: github.event.repository.private
+    uses: ./.github/workflows/route.yml
+    secrets:
+      MINIRUNNER_LEDGER_TOKEN: ${{ secrets.MINIRUNNER_LEDGER_TOKEN }}
+      MINIRUNNER_BILLING_TOKEN: ${{ secrets.MINIRUNNER_BILLING_TOKEN }}
+    with:
+      job_count: 1
+  build:
+    needs: route
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.route.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'minirunner-linux' && 360 || 30 }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "Shard ${{ matrix.shard }} on $RUNNER_NAME"

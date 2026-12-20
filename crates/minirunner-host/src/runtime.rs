@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use minirunner_core::app_setup::{account, Key, Verified};
 use minirunner_core::cache::scan_cache_dir;
 use minirunner_core::config::{
     default_config_path, default_work_root, memory_budget_error, AuthMode, Config, ConfigError,
@@ -15,7 +16,7 @@ use minirunner_core::github::{
 use minirunner_core::monitor::{disk_usage_gb, memory_reading, LiveProbe};
 use minirunner_core::router::{PublishReason, RouterPayload, SyncRecord};
 use minirunner_core::runner::{CommandSpawner, OnDemandJit};
-use minirunner_core::secrets::{system_secret_store, SecretStore, ACCOUNT_APP_KEY, ACCOUNT_PAT};
+use minirunner_core::secrets::{system_secret_store, SecretStore, ACCOUNT_PAT};
 use minirunner_core::timeutil::{now_unix, year_month};
 
 type Fleet = Engine<CommandSpawner, OnDemandJit>;
@@ -41,7 +42,7 @@ impl Host {
         let engine = Engine::new(
             config,
             CommandSpawner::default(),
-            OnDemandJit::default(),
+            OnDemandJit,
             default_work_root(),
         )
         .map_err(|err| err.to_string())?;
@@ -67,6 +68,12 @@ impl Host {
         })
     }
 
+    pub async fn installed_repositories(&self) -> Result<Vec<String>, String> {
+        let cfg = self.snapshot()?.config;
+        let token = self.access_token(&cfg).await?;
+        minirunner_core::manifest::private_repositories(&token).await
+    }
+
     pub fn cache_root(&self) -> Result<PathBuf, String> {
         self.with_engine(|engine| engine.config().cache_root())
     }
@@ -84,7 +91,32 @@ impl Host {
         Ok(())
     }
 
+    pub fn saved_key(&self, config: &Config) -> Result<Key, String> {
+        let store = self.secrets.lock().map_err(|_| "Keychain unavailable.")?;
+        Key::saved(store.as_ref(), &config.github)
+    }
+
     pub fn save_config(&self, config: Config) -> Result<Snapshot, String> {
+        if config.github.auth_mode == AuthMode::GithubApp {
+            return Err("Verify GitHub App access before enabling runners.".into());
+        }
+        self.save(config, None)
+    }
+
+    pub fn enable_app(
+        &self,
+        config: Config,
+        base: &Config,
+        verified: &Verified,
+    ) -> Result<Snapshot, String> {
+        self.save(config, Some((base, verified)))
+    }
+
+    fn save(
+        &self,
+        mut config: Config,
+        review: Option<(&Config, &Verified)>,
+    ) -> Result<Snapshot, String> {
         config.validate().map_err(|err| err.to_string())?;
         self.with_engine(|engine| engine.check_transition(&config))??;
         let held_gb = self
@@ -97,14 +129,41 @@ impl Host {
         if let Some(message) = memory_budget_error(&config, reading.available_gb, held_gb) {
             return Err(message);
         }
-        config
-            .save_to_path(&self.config_path)
-            .map_err(|err| err.to_string())?;
+        if let Some((base, verified)) = review {
+            let current = self.snapshot()?;
+            if !current.workers.is_empty() || current.config != *base {
+                return Err("Workers active or settings changed. Drain and review again.".into());
+            }
+            let store = self.secrets.lock().map_err(|_| "Keychain unavailable.")?;
+            verified.persist(store.as_ref(), &mut config, |cfg| {
+                verified.validate_config(cfg)?;
+                if !self.snapshot()?.workers.is_empty()
+                    || Config::load_path(&self.config_path).as_ref().ok() != Some(base)
+                {
+                    return Err("Settings changed on disk. Reopen setup.".into());
+                }
+                cfg.save_to_path(&self.config_path)
+                    .map_err(|err| err.to_string())
+            })?;
+        } else {
+            config
+                .save_to_path(&self.config_path)
+                .map_err(|err| err.to_string())?;
+        }
         *self.token.lock().map_err(|e| e.to_string())? = None;
         self.with_engine(|engine| {
             engine.apply_config(config).map_err(|err| err.to_string())?;
             Ok::<_, String>(engine.snapshot())
         })?
+    }
+
+    pub fn save_policy(&self, policy: minirunner_core::config::RouterConfig) -> Result<(), String> {
+        let mut cfg = Config::load_path(&self.config_path).map_err(|e| e.to_string())?;
+        cfg.router = policy;
+        cfg.validate().map_err(|e| e.to_string())?;
+        cfg.save_to_path(&self.config_path)
+            .map_err(|e| e.to_string())?;
+        self.with_engine(|e| e.apply_config(cfg).map_err(|e| e.to_string()))?
     }
 
     pub fn toggle_pause(&self) -> Result<Snapshot, String> {
@@ -166,7 +225,7 @@ impl Host {
         };
         let mut probe = LiveProbe::new(disk_path);
         let mut last_billing = 0u64;
-        let mut last_jobs = 0u64;
+
         let mut last_cache = 0u64;
         loop {
             if stop.exists() {
@@ -188,7 +247,7 @@ impl Host {
                     if let Ok(mut cache) = self.token.lock() {
                         *cache = None;
                     }
-                    last_jobs = 0;
+
                     last_billing = 0;
                 }
                 Err(err) => {
@@ -212,13 +271,17 @@ impl Host {
             let now = now_unix();
             let sample = probe.sample(now);
             self.refresh_flags();
-            if now.saturating_sub(last_billing) >= 120 {
+            if self
+                .with_engine(|e| {
+                    e.config().router.enabled
+                        && (e.config().github.auth_mode != AuthMode::GithubApp
+                            || e.config().github.app_billing)
+                })
+                .unwrap_or(false)
+                && now.saturating_sub(last_billing) >= 120
+            {
                 self.refresh_billing().await;
                 last_billing = now;
-            }
-            if now.saturating_sub(last_jobs) >= 60 {
-                self.refresh_jobs().await;
-                last_jobs = now;
             }
             if now.saturating_sub(last_cache) >= 60 {
                 self.refresh_cache(sample.disk_free_gb).await;
@@ -254,6 +317,11 @@ impl Host {
                 if self.quitting() || stop.exists() {
                     break;
                 }
+                let _ = self.with_engine(|engine| {
+                    if let Err(e) = engine.route_waiting(now_unix()) {
+                        engine.note_publish_failure(e);
+                    }
+                });
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
@@ -263,16 +331,39 @@ impl Host {
         let Ok(config) = self.with_engine(|engine| engine.config().clone()) else {
             return;
         };
+        if !config.router.enabled || !config.router.publish_state {
+            return;
+        }
         let variable = config.router.state_variable.clone();
         let json = payload.to_json();
         let detail = match self.access_token(&config).await {
-            Ok(token) => match github_client(token, &config) {
-                Ok(client) => match client.upsert_variable(&variable, &json).await {
-                    Ok(outcome) => Ok(outcome.as_str().to_string()),
-                    Err(err) => Err(err.to_string()),
-                },
-                Err(err) => Err(err),
-            },
+            Ok(token) => {
+                let targets = if config.github.repositories.is_empty() {
+                    vec![config.github.target.clone()]
+                } else {
+                    config.github.repositories.clone()
+                };
+                let mut failures = vec![];
+                for target in targets {
+                    let mut cfg = config.clone();
+                    cfg.github.target = target.clone();
+                    let result = match github_client(token.clone(), &cfg) {
+                        Ok(client) => client
+                            .upsert_variable(&variable, &json)
+                            .await
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = result {
+                        failures.push(format!("{target}: {e}"))
+                    }
+                }
+                if failures.is_empty() {
+                    Ok("Updated".to_string())
+                } else {
+                    Err(failures.join("; "))
+                }
+            }
             Err(err) => Err(err),
         };
         let _ = self.with_engine(|engine| match &detail {
@@ -331,7 +422,7 @@ impl Host {
                     .secrets
                     .lock()
                     .map_err(|err| err.to_string())?
-                    .get(ACCOUNT_APP_KEY)
+                    .get(&account(&config.github))
                     .map_err(|err| err.to_string())?
                     .filter(|value| !value.trim().is_empty())
                     .ok_or_else(|| "GitHub App private key is not in the Keychain".to_string())?;
@@ -375,24 +466,6 @@ impl Host {
         });
     }
 
-    async fn refresh_jobs(&self) {
-        let Ok(config) = self.with_engine(|engine| engine.config().clone()) else {
-            return;
-        };
-        let Ok(token) = self.access_token(&config).await else {
-            return;
-        };
-        let Ok(client) = github_client(token, &config) else {
-            return;
-        };
-        let Ok(Ok(jobs)) =
-            tokio::time::timeout(Duration::from_secs(8), client.list_recent_jobs()).await
-        else {
-            return;
-        };
-        let _ = self.with_engine(|engine| engine.ingest_remote_jobs(&jobs, now_unix()));
-    }
-
     async fn refresh_cache(&self, disk_free_gb: f64) {
         let Ok((root, prefixes)) = self.with_engine(|engine| {
             let root = engine.config().cache_root();
@@ -420,7 +493,9 @@ impl Host {
 
     fn refresh_flags(&self) {
         let pat = self.secret_present(ACCOUNT_PAT);
-        let app_key = self.secret_present(ACCOUNT_APP_KEY);
+        let app_key = self
+            .with_engine(|e| account(&e.config().github))
+            .is_ok_and(|slot| self.secret_present(&slot));
         let _ = self.with_engine(|engine| engine.set_credential_flags(pat, app_key));
     }
 
