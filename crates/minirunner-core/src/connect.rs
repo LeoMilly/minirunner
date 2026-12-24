@@ -73,6 +73,45 @@ pub struct RuntimeStatus {
     pub installed: bool,
     pub running: bool,
     pub reachable: bool,
+    /// Docker's reported VM memory, independent of host RAM.
+    #[serde(default)]
+    pub vm_memory_bytes: Option<u64>,
+}
+
+impl RuntimeStatus {
+    pub fn vm_memory_gb(self) -> Option<f64> {
+        self.vm_memory_bytes
+            .filter(|&n| n > 0)
+            .map(|n| n as f64 / 1_073_741_824.)
+    }
+    pub fn suggested_limits(self, available_ram_gb: f64) -> (u32, u32) {
+        self.initial_limits(available_ram_gb, false)
+    }
+
+    pub fn fixed_memory_gb(self, available_ram_gb: f64, count: u32) -> u32 {
+        let available = self
+            .vm_memory_gb()
+            .map_or(available_ram_gb, |vm| vm.min(available_ram_gb));
+        (crate::config::linux_memory_cap_gb(available, 0.) / count.max(1)).clamp(1, 6)
+    }
+
+    /// Container limits are ceilings, so warn about overcommit without preventing setup.
+    pub fn overcommitted_vm_gb(self, count: u32, memory_gb: u32) -> Option<f64> {
+        self.vm_memory_gb()
+            .filter(|vm| f64::from(count) * f64::from(memory_gb) > *vm)
+    }
+
+    pub fn initial_limits(self, available_ram_gb: f64, pool: bool) -> (u32, u32) {
+        let available = self
+            .vm_memory_gb()
+            .map_or(available_ram_gb, |vm| vm.min(available_ram_gb));
+        // Leave the usual OS headroom. An 8 GiB VM reports slightly less
+        // than 8 GiB to Docker but can still fit two 3 GiB pool workers.
+        let room = crate::config::linux_memory_cap_gb(available, 0.);
+        let minimum_for_two = if pool { 6 } else { 8 };
+        let slots = if room >= minimum_for_two { 2 } else { 1 };
+        (slots, (room / slots).clamp(1, 6))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +119,8 @@ pub struct Runtimes {
     pub docker_cli: bool,
     pub desktop: RuntimeStatus,
     pub colima: RuntimeStatus,
+    #[serde(default)]
+    pub orbstack: RuntimeStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,10 +133,24 @@ pub enum Readiness {
 }
 
 impl Runtimes {
+    /// Only used on the very first probe. Never override a user's choice.
+    pub fn recommended(&self) -> LinuxRuntime {
+        LinuxRuntime::ALL
+            .into_iter()
+            .find(|&r| self.readiness(r) == Readiness::Ready)
+            .or_else(|| {
+                LinuxRuntime::ALL
+                    .into_iter()
+                    .find(|&r| self.status(r).installed)
+            })
+            .unwrap_or(LinuxRuntime::Colima)
+    }
+
     pub fn status(&self, runtime: LinuxRuntime) -> RuntimeStatus {
         match runtime {
             LinuxRuntime::Docker => self.desktop,
             LinuxRuntime::Colima => self.colima,
+            LinuxRuntime::OrbStack => self.orbstack,
         }
     }
 
@@ -115,6 +170,16 @@ impl Runtimes {
     }
 }
 
+pub fn set_limits(runners: &mut crate::config::RunnersConfig, slots: u32, memory_gb: u32) {
+    runners.max_concurrent = slots;
+    runners.max_idle = runners.max_idle.min(slots);
+    runners.min_idle = runners.min_idle.min(slots);
+    runners.container_memory_gb = memory_gb;
+    runners.node_max_old_space_mb = runners
+        .node_max_old_space_mb
+        .min(memory_gb.saturating_mul(1024));
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusCard {
     pub id: String,
@@ -129,6 +194,8 @@ pub struct EnvironmentReport {
     pub os_name: String,
     pub os_version: String,
     pub ram_gb: f64,
+    #[serde(default)]
+    pub available_ram_gb: f64,
     pub disk_free_gb: f64,
     pub disk_total_gb: f64,
     pub cards: Vec<StatusCard>,
@@ -221,6 +288,7 @@ pub fn assess_connection(github: &GithubConfig, evidence: &ConnectionEvidence) -
         auth_mode: match github.auth_mode {
             AuthMode::GithubApp => "github_app",
             AuthMode::Pat => "pat",
+            AuthMode::Fixed => "fixed",
         }
         .into(),
         checks: vec![
@@ -299,46 +367,47 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
         ("ok", ram_detail)
     };
 
-    let (disk_health, disk_detail) = if probe.disk_free_gb >= 25.0 {
+    let (disk_health, disk_detail) = if probe.disk_free_gb
+        >= crate::config::DEFAULT_DISK_WATERMARK_GIB as f64
+    {
         (
             "ok",
             format!(
-                "{:.1} GB free of {:.1} GB",
+                "{:.1} GiB free of {:.1} GiB",
                 probe.disk_free_gb, probe.disk_total_gb
             ),
         )
     } else if probe.disk_free_gb >= 12.0 {
-        tips.push("Free disk is under the 25 GB cache watermark. Cleanup will run sooner.".into());
+        tips.push(
+            "Disk space is low. Check the cleanup threshold and protected caches in the Cache tab."
+                .into(),
+        );
         (
             "warn",
             format!(
-                "{:.1} GB free of {:.1} GB",
+                "{:.1} GiB free of {:.1} GiB",
                 probe.disk_free_gb, probe.disk_total_gb
             ),
         )
     } else {
         tips.push(
-            "Free disk is under the 12 GB hard floor. MiniRunner will not start new workers until you free space."
+            "Free disk is under the default 12 GiB hard floor. Check the limit before starting workers."
                 .into(),
         );
         (
             "bad",
             format!(
-                "{:.1} GB free of {:.1} GB",
+                "{:.1} GiB free of {:.1} GiB",
                 probe.disk_free_gb, probe.disk_total_gb
             ),
         )
     };
 
     let runtimes = probe.runtimes;
-    let colima = runtime_card("colima", "Colima", runtimes.readiness(LinuxRuntime::Colima));
-    let docker = runtime_card(
-        "docker",
-        "Docker Desktop",
-        runtimes.readiness(LinuxRuntime::Docker),
-    );
+    let runtime =
+        |r: LinuxRuntime| runtime_card(r.as_str(), r.display_name(), runtimes.readiness(r));
     if !runtimes.docker_cli {
-        tips.push("Install the Docker CLI for Colima or use Docker Desktop’s bundled CLI.".into());
+        tips.push("Install the Docker CLI for Colima or open OrbStack or Docker Desktop to set up their bundled tools.".into());
     }
 
     EnvironmentReport {
@@ -346,6 +415,7 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
         os_name: probe.os_name.clone(),
         os_version: probe.os_version.clone(),
         ram_gb: probe.ram_gb,
+        available_ram_gb: probe.available_ram_gb,
         disk_free_gb: probe.disk_free_gb,
         disk_total_gb: probe.disk_total_gb,
         cards: vec![
@@ -367,8 +437,9 @@ pub fn assess_environment(probe: &EnvironmentProbe) -> EnvironmentReport {
                 health: disk_health.into(),
                 detail: disk_detail,
             },
-            colima,
-            docker,
+            runtime(LinuxRuntime::Colima),
+            runtime(LinuxRuntime::OrbStack),
+            runtime(LinuxRuntime::Docker),
         ],
         tips,
     }
@@ -399,6 +470,91 @@ fn runtime_card(id: &str, title: &str, state: Readiness) -> StatusCard {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn pool_prefers_two_workers_without_exceeding_the_host_or_vm_budget() {
+        let runtime = RuntimeStatus {
+            vm_memory_bytes: Some(8_308_367_360),
+            ..Default::default()
+        };
+        assert_eq!(runtime.initial_limits(16., true), (2, 3));
+        assert_eq!(runtime.initial_limits(6.9, true), (1, 5));
+        assert_eq!(runtime.initial_limits(16., false), (1, 6));
+        assert_eq!(RuntimeStatus::default().initial_limits(20., true), (2, 6));
+    }
+
+    #[test]
+    fn recommend_orbstack_when_it_is_the_available_engine() {
+        let mut runtimes = Runtimes::default();
+        runtimes.orbstack.installed = true;
+        assert_eq!(runtimes.recommended(), LinuxRuntime::OrbStack);
+        assert_eq!(
+            runtimes.readiness(LinuxRuntime::OrbStack),
+            Readiness::MissingCli
+        );
+        runtimes.docker_cli = true;
+        runtimes.colima.installed = true;
+        runtimes.orbstack.running = true;
+        assert_eq!(
+            runtimes.readiness(LinuxRuntime::OrbStack),
+            Readiness::Unreachable
+        );
+        runtimes.orbstack.reachable = true;
+        assert_eq!(runtimes.recommended(), LinuxRuntime::OrbStack);
+        runtimes.colima = runtimes.orbstack;
+        assert_eq!(runtimes.recommended(), LinuxRuntime::Colima);
+    }
+
+    #[test]
+    fn recommend_a_running_engine_and_limits_that_fit_the_mac() {
+        let mut facts = Runtimes::default();
+        assert_eq!(facts.recommended(), LinuxRuntime::Colima);
+        facts.desktop.installed = true;
+        assert_eq!(facts.recommended(), LinuxRuntime::Docker);
+        facts.colima.installed = true;
+        facts.docker_cli = true;
+        facts.desktop.running = true;
+        facts.desktop.reachable = true;
+        assert_eq!(facts.recommended(), LinuxRuntime::Docker);
+        facts.colima = facts.desktop;
+        assert_eq!(facts.recommended(), LinuxRuntime::Colima);
+        assert_eq!(facts.colima.suggested_limits(20.), (2, 6));
+        facts.colima.vm_memory_bytes = Some(8 * 1_073_741_824);
+        assert_eq!(facts.colima.suggested_limits(20.), (1, 6));
+        assert_eq!(facts.colima.suggested_limits(4.), (1, 3));
+        assert_eq!(facts.desktop.suggested_limits(20.), (2, 6));
+        for (available, expected) in [
+            (1., (1, 1)),
+            (3.9, (1, 2)),
+            (8., (1, 6)),
+            (9., (2, 4)),
+            (32., (2, 6)),
+        ] {
+            let (slots, memory) = RuntimeStatus::default().suggested_limits(available);
+            assert_eq!((slots, memory), expected);
+            let mut c = Config::default();
+            set_limits(&mut c.runners, slots, memory);
+            c.validate().unwrap();
+            assert!(c.runners.max_idle <= slots);
+            assert!(c.runners.node_max_old_space_mb <= memory * 1024);
+        }
+    }
+
+    #[test]
+    fn fixed_memory_suggestion_reserves_headroom_and_scales_with_count() {
+        let runtime = RuntimeStatus {
+            vm_memory_bytes: Some(9 * 1_073_741_824),
+            ..Default::default()
+        };
+        for (count, memory) in [(1, 6), (2, 4), (3, 2), (4, 2), (8, 1)] {
+            assert_eq!(runtime.fixed_memory_gb(32., count), memory);
+        }
+        assert_eq!(runtime.fixed_memory_gb(5., 2), 2);
+        assert_eq!(runtime.fixed_memory_gb(3., 8), 1);
+        assert_eq!(runtime.overcommitted_vm_gb(3, 3), None);
+        assert_eq!(runtime.overcommitted_vm_gb(5, 2), Some(9.));
+        assert_eq!(RuntimeStatus::default().overcommitted_vm_gb(8, 12), None);
+    }
 
     fn github() -> GithubConfig {
         let mut config = Config::default();
@@ -525,11 +681,14 @@ mod tests {
                     installed: true,
                     running: true,
                     reachable: true,
+                    vm_memory_bytes: None,
                 },
+                orbstack: RuntimeStatus::default(),
                 colima: RuntimeStatus {
                     installed: false,
                     running: false,
                     reachable: false,
+                    vm_memory_bytes: None,
                 },
             },
         });
@@ -557,11 +716,14 @@ mod tests {
                     installed: true,
                     running: false,
                     reachable: false,
+                    vm_memory_bytes: None,
                 },
+                orbstack: RuntimeStatus::default(),
                 colima: RuntimeStatus {
                     installed: false,
                     running: false,
                     reachable: false,
+                    vm_memory_bytes: None,
                 },
             },
         });
@@ -587,11 +749,14 @@ mod tests {
                     installed: false,
                     running: false,
                     reachable: false,
+                    vm_memory_bytes: None,
                 },
+                orbstack: RuntimeStatus::default(),
                 colima: RuntimeStatus {
                     installed: false,
                     running: false,
                     reachable: false,
+                    vm_memory_bytes: None,
                 },
             },
         });
@@ -608,7 +773,7 @@ mod tests {
             .iter()
             .any(|card| card.id == "os" && card.health == "warn"));
         assert!(missing.tips.iter().any(|tip| tip.contains("Docker CLI")));
-        assert!(missing.tips.iter().any(|tip| tip.contains("12 GB")));
+        assert!(missing.tips.iter().any(|tip| tip.contains("12 GiB")));
         assert!(missing.tips.iter().any(|tip| tip.contains("macOS")));
 
         let tight = assess_environment(&EnvironmentProbe {
@@ -624,11 +789,14 @@ mod tests {
                     installed: false,
                     running: false,
                     reachable: false,
+                    vm_memory_bytes: None,
                 },
+                orbstack: RuntimeStatus::default(),
                 colima: RuntimeStatus {
                     installed: true,
                     running: true,
                     reachable: true,
+                    vm_memory_bytes: None,
                 },
             },
         });

@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn preview_uses_unsaved_choice_and_return_ignores_outstanding_results() {
         let mut ui = init_placeholder();
-        for selected in [LinuxRuntime::Docker, LinuxRuntime::Colima] {
+        for selected in LinuxRuntime::ALL {
             ui.runtime = selected;
             preview(&mut ui); // No handle or host. No Docker process is started.
             assert_eq!(runtime(&ui), Some(selected));

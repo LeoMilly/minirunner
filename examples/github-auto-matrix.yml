@@ -1,0 +1,32 @@
+name: MiniRunner parallel check
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_count:
+        description: Number of independent jobs (1–256)
+        type: number
+        default: 4
+        required: true
+
+permissions: {}
+jobs:
+  route:
+    if: github.event.repository.private
+    uses: ./.github/workflows/choose-runner.yml
+    with:
+      job_count: ${{ inputs.job_count }}
+  test:
+    needs: route
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.route.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      # Split tests by the zero-based shard index. Keep deployments outside the matrix.
+      - name: Report assignment
+        env:
+          SHARD: ${{ matrix.shard }}
+          COUNT: ${{ inputs.job_count }}
+        run: echo "Shard $SHARD of $COUNT on $RUNNER_NAME ($RUNNER_OS / $RUNNER_ARCH)"

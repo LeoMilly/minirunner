@@ -98,3 +98,100 @@ fn launchctl(args: &[&str]) -> Result<std::process::Output, String> {
         .output()
         .map_err(|err| format!("launchctl: {err}"))
 }
+
+// A native Actions listener can outlive the menu bar app. This optional
+// login item only opens the local cleanup watcher, never the runner supervisor.
+#[cfg(any(target_os = "macos", test))]
+const CLEANUP_LABEL: &str = "com.minirunner.cleanup";
+
+#[cfg(any(target_os = "macos", test))]
+fn cleanup_plist(program: &std::path::Path) -> Result<String, String> {
+    use minirunner_core::launchd::{validate_program_path, xml_escape};
+    validate_program_path(program).map_err(|e| e.to_string())?;
+    let program = xml_escape(program.to_str().unwrap_or_default());
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{CLEANUP_LABEL}</string>
+<key>ProgramArguments</key>
+<array><string>{program}</string><string>cleanup</string><string>--watch</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>ThrottleInterval</key><integer>60</integer>
+<key>ProcessType</key><string>Background</string>
+</dict></plist>
+"#
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_cleanup_login(enable: bool) -> Result<(), String> {
+    use minirunner_core::launchd::DEFAULT_PROGRAM;
+    use std::fs;
+    let plist = current_user_plist_path()
+        .map_err(|e| e.to_string())?
+        .with_file_name(format!("{CLEANUP_LABEL}.plist"));
+    let domain = gui_domain(current_uid());
+    let service = format!("{domain}/{CLEANUP_LABEL}");
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    if enable && program != std::path::Path::new(DEFAULT_PROGRAM) {
+        return Err(
+            "Enable cleanup at login from the installed /Applications/MiniRunner.app.".into(),
+        );
+    }
+    let xml = cleanup_plist(std::path::Path::new(DEFAULT_PROGRAM))?;
+    if plist.is_symlink()
+        || (plist.exists() && fs::read_to_string(&plist).as_deref().ok() != Some(&xml))
+    {
+        return Err("The cleanup login item has been modified. Check it before continuing.".into());
+    }
+    let loaded = launchctl(&["print", &service])?.status.success();
+    if !enable {
+        if loaded && !launchctl(&["bootout", &service])?.status.success() {
+            return Err("Cannot stop the cleanup login item.".into());
+        }
+        if plist.exists() {
+            fs::remove_file(plist).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    let new = !plist.exists();
+    if new {
+        use std::io::Write;
+        fs::create_dir_all(plist.parent().unwrap()).map_err(|e| e.to_string())?;
+        fs::File::create_new(&plist)
+            .and_then(|mut f| f.write_all(xml.as_bytes()))
+            .map_err(|e| e.to_string())?;
+    }
+    if !loaded {
+        let output = launchctl(&["bootstrap", &domain, &plist.to_string_lossy()])?;
+        if !output.status.success() {
+            if new {
+                let _ = fs::remove_file(&plist);
+            }
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_cleanup_login(_: bool) -> Result<(), String> {
+    Err("Cleanup at login requires macOS.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_is_independent_of_the_runner_login_item() {
+        let xml =
+            cleanup_plist(std::path::Path::new("/Applications/A & B.app/minirunner")).unwrap();
+        assert!(xml.contains("A &amp; B.app"));
+        assert!(xml.contains("<string>cleanup</string><string>--watch</string>"));
+        assert!(!xml.contains("com.minirunner.app") && !xml.contains("<string>start</string>"));
+        assert!(cleanup_plist(std::path::Path::new("minirunner")).is_err());
+    }
+}

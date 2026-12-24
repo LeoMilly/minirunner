@@ -6,6 +6,10 @@ use thiserror::Error;
 use crate::config::{local_label, Provider, ProviderKind};
 use crate::github::{BillingUsage, GithubApi, GithubError};
 
+/// Deliberately separate from the budgeted Hybrid router's state. This signal
+/// contains no credentials, repository names, billing data or hosted labels.
+pub const AUTO_VARIABLE: &str = "MINIRUNNER_CAPACITY";
+
 /// Remaining room before recent reservations. None means budget-only routing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capacity {
@@ -43,6 +47,17 @@ pub struct RouterPayload {
 }
 
 impl RouterPayload {
+    pub fn availability_json(&self) -> String {
+        serde_json::json!({
+            "version": 1,
+            "mac_label": self.mac_label,
+            "updated_at": self.updated_at,
+            "free_slots": if self.offline {0} else {self.free_slots},
+            "offline": self.offline,
+        })
+        .to_string()
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".into())
     }
@@ -131,6 +146,15 @@ pub struct PublishPlanner {
 
 impl PublishPlanner {
     pub fn for_router(config: &crate::config::RouterConfig) -> Self {
+        if config.free_pool.is_some() {
+            // Refresh even unchanged labels so an externally reset variable recovers.
+            return Self::new(if config.pool_standby { 30 } else { 60 }, true);
+        }
+        if config.github_auto {
+            // The Actions job accepts a sample for 90 s. Publish changes on
+            // the next scan, with room for two missed idle heartbeats.
+            return Self::new(30, true);
+        }
         let mut planner = Self::new(config.heartbeat_interval_sec, config.push_on_change);
         planner.confirm_free_slots = config.publish_state;
         planner
@@ -337,6 +361,51 @@ pub fn mac_label_from(providers: &[Provider]) -> String {
 mod tests {
     use super::*;
     use crate::config::Config;
+    #[test]
+    fn optional_standby_publishes_even_when_the_local_label_stays_the_same() {
+        let mut cfg = Config::default();
+        cfg.router.free_pool = Some(crate::config::FreePool::for_owner(true));
+        for (enabled, interval) in [(false, 60), (true, 30)] {
+            cfg.router.pool_standby = enabled;
+            let mut planner = PublishPlanner::for_router(&cfg.router);
+            let state = payload(2, "self-hosted", 100);
+            planner.mark_published(state.clone(), 100);
+            assert_eq!(planner.plan(&state, 99 + interval, false, false), None);
+            assert_eq!(
+                planner.plan(&state, 100 + interval, false, false),
+                Some(PublishReason::Heartbeat)
+            );
+        }
+    }
+
+    #[test]
+    fn github_auto_shares_only_capacity_and_refreshes_unchanged_slots() {
+        let mut config = Config::default();
+        config.router.github_auto = true;
+        let mut planner = PublishPlanner::for_router(&config.router);
+        let mut state = payload(2, "ubuntu-latest", 100);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&state.availability_json()).unwrap(),
+            serde_json::json!({"version":1,"free_slots":2,"updated_at":100,"mac_label":state.mac_label,"offline":false})
+        );
+        planner.mark_published(state.clone(), 100);
+        state.updated_at = 127;
+        assert!(planner.plan(&state, 127, false, false).is_none());
+        assert_eq!(
+            planner.plan(&state, 130, false, false),
+            Some(PublishReason::Heartbeat)
+        );
+        state.offline = true;
+        assert_eq!(
+            planner.plan(&state, 127, false, false),
+            Some(PublishReason::Change)
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&state.availability_json()).unwrap()
+                ["free_slots"],
+            0
+        );
+    }
     use crate::github::{MockGithub, UpsertOutcome};
 
     fn payload(slots: u32, overflow: &str, at: u64) -> RouterPayload {

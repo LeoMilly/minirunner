@@ -2,12 +2,14 @@
 use super::*;
 use crate::config::GithubConfig;
 use crate::github::{HostedJobs, QueueSample};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
 pub struct RepoView {
     pub name: String,
     pub queued: usize,
+    #[serde(default)]
+    pub sampled_at: Option<u64>,
     pub running: usize,
     pub completed: u64,
     pub minutes: u64,
@@ -32,9 +34,57 @@ pub(super) struct Pool {
     next: usize,
     queue: BTreeMap<String, Observation>,
     served: BTreeMap<String, u64>,
+    fixed_failures: BTreeSet<String>,
+    fixed_starts: BTreeMap<String, u64>,
     totals: BTreeMap<String, (u64, u64)>,
 }
+fn targets(cfg: &GithubConfig) -> Vec<&str> {
+    if cfg.fixed.as_ref().is_some_and(|f| f.per_repository()) {
+        crate::fixed::bindings(cfg)
+            .into_iter()
+            .map(|b| b.name)
+            .collect()
+    } else {
+        cfg.repositories.iter().map(String::as_str).collect()
+    }
+}
+
 impl Pool {
+    pub(super) fn observe_fixed(&mut self, name: String, sample: Option<QueueSample>, at: u64) {
+        // A job can start while its earlier API scan is in flight. Never
+        // restore demand consumed by a hook after the scan began.
+        if self.fixed_starts.get(&name).is_some_and(|t| *t >= at) {
+            return;
+        }
+        if sample.is_none() {
+            self.fixed_failures.insert(name.clone());
+        } else {
+            self.fixed_failures.remove(&name);
+        }
+        self.observe(name, sample, at);
+    }
+
+    pub(super) fn fixed_warning(&self) -> Option<String> {
+        self.fixed_failures.first().map(|name|format!("Cannot check the Actions queue for {name}. Check GitHub CLI access and API limits. Retrying automatically."))
+    }
+
+    pub(super) fn fixed_started(&mut self, name: &str, now: u64) {
+        self.fixed_starts.insert(name.into(), now);
+        *self.served.entry(name.to_owned()).or_default() += 1;
+        if let Some(obs) = self.queue.get_mut(name) {
+            obs.sample.local = obs.sample.local.saturating_sub(1);
+        }
+    }
+
+    pub(super) fn fixed_demand(&self, name: &str, now: u64) -> (usize, u64) {
+        let queued = self
+            .queue
+            .get(name)
+            .filter(|o| now.checked_sub(o.at).is_some_and(|age| age <= 60))
+            .map_or(0, |o| o.sample.local);
+        (queued, self.served.get(name).copied().unwrap_or_default())
+    }
+
     pub(super) fn scan(&mut self, repos: &[String]) -> String {
         let repo = repos[self.next % repos.len()].clone();
         self.next = (self.next + 1) % repos.len();
@@ -47,6 +97,8 @@ impl Pool {
     }
     pub(super) fn invalidate(&mut self) {
         self.queue.clear();
+        self.fixed_starts.clear();
+        self.fixed_failures.clear();
     }
     pub(super) fn observe(&mut self, repo: String, sample: Option<QueueSample>, at: u64) {
         if let Some(sample) = sample {
@@ -66,11 +118,10 @@ impl Pool {
         if config.scope != crate::config::Scope::Repo {
             return None;
         }
-        let repos = if config.repositories.is_empty() {
-            std::slice::from_ref(&config.target)
-        } else {
-            config.repositories.as_slice()
-        };
+        let mut repos = targets(config);
+        if repos.is_empty() {
+            repos.push(&config.target);
+        }
         let mut all = Activity {
             at: now,
             local: 0,
@@ -123,21 +174,22 @@ impl Pool {
         Some(repo)
     }
     pub(super) fn views(&self, cfg: &GithubConfig, workers: &[Worker]) -> Vec<RepoView> {
-        cfg.repositories
-            .iter()
+        targets(cfg)
+            .into_iter()
             .map(|name| {
                 let (completed, minutes) = self.totals.get(name).copied().unwrap_or_default();
                 RepoView {
-                    name: name.clone(),
+                    name: name.to_owned(),
                     completed,
                     minutes,
                     weight: cfg.weights.get(name).copied().unwrap_or(1),
+                    sampled_at: self.queue.get(name).map(|x| x.at),
                     queued: self.queue.get(name).map_or(0, |x| x.sample.local),
                     running: workers
                         .iter()
                         .filter(|w| {
                             matches!(w.state, WorkerState::Busy | WorkerState::Draining)
-                                && w.registration.as_ref().is_some_and(|r| &r.target == name)
+                                && w.registration.as_ref().is_some_and(|r| r.target == name)
                         })
                         .count(),
                 }

@@ -5,8 +5,9 @@ use super::LinuxRuntime;
 pub fn environment() -> (LinuxRuntime, tempfile::TempDir) {
     let runtime = match std::env::var("MINIRUNNER_TEST_RUNTIME").as_deref() {
         Ok("colima") | Err(std::env::VarError::NotPresent) => LinuxRuntime::Colima,
+        Ok("orbstack") => LinuxRuntime::OrbStack,
         Ok("docker") => LinuxRuntime::Docker,
-        _ => panic!("MINIRUNNER_TEST_RUNTIME must be colima or docker"),
+        _ => panic!("MINIRUNNER_TEST_RUNTIME must be colima, orbstack or docker"),
     };
     let root = tempfile::Builder::new()
         .prefix(".MiniRunner smoke, ")

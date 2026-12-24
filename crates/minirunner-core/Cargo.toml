@@ -10,7 +10,7 @@ description = "Pure Rust core for MiniRunner: config, routing, scaling, cache, a
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["process", "io-util"] }
 async-trait = { workspace = true }
 toml = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

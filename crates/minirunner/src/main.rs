@@ -1,13 +1,32 @@
 mod cli;
+mod init;
 mod ui;
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
+    let command = args.next();
+    let args: Vec<_> = args.collect();
+    match command.as_deref() {
         None | Some("ui") => ui::run(),
         #[cfg(debug_assertions)]
         Some("--snap") => ui::preview::capture(),
-        Some("install") => cli::install(),
+        Some(
+            cmd @ ("connect" | "install" | "init" | "standby" | "team" | "public-app" | "cleanup"),
+        ) => {
+            let result = match cmd {
+                "connect" => cli::connect(args),
+                "cleanup" => cli::cleanup(args),
+                "install" => cli::install(args),
+                "team" => cli::team(args),
+                "public-app" => cli::public_app(args),
+                "standby" => cli::standby(args),
+                _ => init::run(args),
+            };
+            if let Err(message) = result {
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
+        }
         Some("status") => cli::status(),
         Some("stop") => cli::stop(),
         Some("start") => cli::start(),

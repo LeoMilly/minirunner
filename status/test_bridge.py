@@ -96,6 +96,11 @@ class Tests(unittest.TestCase):
 
     def test_states(self):
         self.assertEqual(bridge.runner(SAMPLE, 1000)['state'], 'monitoring')
+        offline = dict(SAMPLE, docker_unavailable=True, free_slots=0)
+        self.assertEqual(bridge.runner(offline, 1000)['state'], 'attention')
+        self.assertEqual(bridge.runner(dict(offline, paused=True), 1000)['state'], 'paused')
+        self.assertEqual(bridge.runner(dict(offline, docker_unavailable=False), 1000)['state'], 'monitoring')
+        self.assertNotIn('docker_unavailable', bridge.runner(offline, 1000))
         self.assertEqual(bridge.runner(dict(SAMPLE, paused=True), 1000)['state'], 'paused')
         self.assertEqual(bridge.runner(dict(SAMPLE, draining=True), 1000)['state'], 'draining')
         self.assertEqual(bridge.runner(SAMPLE, 1111), dict(state='stale', sample=990))

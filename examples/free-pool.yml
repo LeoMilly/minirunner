@@ -1,0 +1,17 @@
+name: MiniRunner check
+
+on:
+  push:
+    paths: ['.github/workflows/minirunner.yml']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    if: github.event.repository.private
+    runs-on: ${{ vars.MINIRUNNER || 'self-hosted' }}
+    timeout-minutes: 5
+    steps:
+      - name: Identify the runner
+        run: echo "Running on $RUNNER_NAME ($RUNNER_OS / $RUNNER_ARCH)"

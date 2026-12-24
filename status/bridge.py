@@ -34,7 +34,7 @@ def runner(data, now):
     if not all(type(x) in (float, int) and 0 <= x <= 100 for x in metrics):
         return unknown
     state = ('draining' if data['draining'] else 'paused' if data['paused'] else
-             'attention' if data.get('last_error') else 'monitoring')
+             'attention' if data.get('docker_unavailable') is True or data.get('last_error') else 'monitoring')
     result = dict(state=state, sample=at, cpu=round(metrics[0]), memory=round(metrics[1]),
                 busy=data['active_slots'], idle=data['idle_slots'], free=data['free_slots'],
                 capacity=data['concurrency_cap'], maximum=data['max_concurrent'])

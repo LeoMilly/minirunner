@@ -11,6 +11,8 @@ use thiserror::Error;
 use crate::config::Scope;
 use crate::timeutil::{now_unix, parse_iso8601_unix};
 
+mod org_plan;
+
 #[derive(Debug, Error)]
 pub enum GithubError {
     #[error("missing GitHub credentials in the keychain")]
@@ -98,6 +100,12 @@ pub struct RemoteJob {
     pub id: String,
     pub label: String,
     pub created_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRun {
+    pub id: u64,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +475,7 @@ pub struct GithubClient<T> {
     transport: T,
     endpoint: GithubEndpoint,
     included_minutes: f64,
+    verify_free_plan_with_gh: bool,
 }
 
 impl<T> GithubClient<T> {
@@ -475,11 +484,206 @@ impl<T> GithubClient<T> {
             transport,
             endpoint,
             included_minutes,
+            verify_free_plan_with_gh: false,
         }
+    }
+
+    pub fn with_gh_plan_check(mut self, enabled: bool) -> Self {
+        self.verify_free_plan_with_gh = enabled;
+        self
     }
 }
 
+pub(crate) fn parse_latest_check(
+    data: &serde_json::Value,
+) -> Result<Option<CheckRun>, GithubError> {
+    let runs = data["workflow_runs"]
+        .as_array()
+        .ok_or_else(|| GithubError::Parse("Missing workflow runs.".into()))?;
+    let Some(run) = runs.first() else {
+        return Ok(None);
+    };
+    let id = run["id"]
+        .as_u64()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| GithubError::Parse("Missing run ID.".into()))?;
+    let status = run["conclusion"]
+        .as_str()
+        .or_else(|| run["status"].as_str())
+        .unwrap_or("unknown");
+    Ok(Some(CheckRun {
+        id,
+        status: status.into(),
+    }))
+}
+
 impl<T: HttpTransport> GithubClient<T> {
+    /// Match the configured repository again before publishing capacity or
+    /// opening the workflow editor. Access may have changed since setup.
+    pub async fn private_branch(&self) -> Result<String, GithubError> {
+        if self.endpoint.scope != Scope::Repo {
+            return Err(GithubError::Auth("Choose a private repository.".into()));
+        }
+        let repo = self.get(self.base()).await?;
+        if repo["private"] != true
+            || repo["visibility"] != "private"
+            || repo["archived"] != false
+            || repo["disabled"] == true
+            || !repo["full_name"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case(&self.endpoint.target))
+        {
+            return Err(GithubError::Auth(
+                "Check the selected private repository.".into(),
+            ));
+        }
+        repo["default_branch"]
+            .as_str()
+            .filter(|b| !b.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| GithubError::Parse("Missing default branch.".into()))
+    }
+
+    pub async fn publish_capacity(&self, json: &str) -> Result<UpsertOutcome, GithubError> {
+        self.private_branch().await?;
+        self.upsert_variable(crate::router::AUTO_VARIABLE, json)
+            .await
+    }
+
+    /// Only a product-wide, blocking $0 Actions budget qualifies. A SKU-specific
+    /// limit or an alert does not protect every standard Linux build.
+    pub async fn actions_zero_budget(&self) -> Result<bool, GithubError> {
+        let owner = self
+            .endpoint
+            .target
+            .split_once('/')
+            .map(|(name, _)| name)
+            .filter(|name| {
+                self.endpoint.scope == Scope::Repo && crate::config::is_github_login(name)
+            })
+            .ok_or_else(|| {
+                GithubError::Auth("Select a repository owned by the organization.".into())
+            })?;
+        let response = self.get(format!(
+            "https://api.github.com/organizations/{owner}/settings/billing/budgets?scope=organization&per_page=100"
+        )).await?;
+        Ok(crate::free_pool::github_zero_budget(&response))
+    }
+
+    /// Do not overwrite a pre-existing project variable with unrelated contents.
+    /// The public API has no conditional writes. Use one publisher per repository.
+    pub async fn publish_runner(&self, label: &str) -> Result<(), GithubError> {
+        self.publish_pool(label, None).await
+    }
+
+    pub async fn publish_pool(
+        &self,
+        label: &str,
+        mac: Option<&crate::free_pool::MacSignal>,
+    ) -> Result<(), GithubError> {
+        use crate::free_pool::{MacState, BLACKSMITH, GITHUB, LOCAL, MAC_VARIABLE, VARIABLE};
+        if !matches!(label, LOCAL | GITHUB | BLACKSMITH)
+            || mac.is_some_and(|m| {
+                !m.repo.eq_ignore_ascii_case(&self.endpoint.target)
+                    || m.v != 1
+                    || m.at == 0
+                    || m.app == 0
+                    || m.installation == 0
+                    || (label != LOCAL && m.state != MacState::Online)
+                    || (label == GITHUB && !m.github)
+                    || (label == BLACKSMITH && !m.blacksmith)
+            })
+        {
+            return Err(GithubError::Auth(
+                "Invalid pool label or Mac signal.".into(),
+            ));
+        }
+        self.private_branch().await?;
+        let signal = async |mac: &crate::free_pool::MacSignal| {
+            let raw = serde_json::to_string(mac)
+                .map_err(|_| GithubError::Parse("Invalid Mac signal.".into()))?;
+            self.write_pool_variable(MAC_VARIABLE, &raw, |previous| {
+                mac.accepts_previous(previous)
+            })
+            .await
+        };
+        let runner = || {
+            self.write_pool_variable(VARIABLE, label, |v| {
+                matches!(v, LOCAL | GITHUB | BLACKSMITH)
+            })
+        };
+        // Reclaim routing before publishing a new label on wake. On clean
+        // shutdown restore the local label before handing off to the Worker.
+        match mac {
+            Some(m) if m.state == MacState::Offline => {
+                runner().await?;
+                signal(m).await
+            }
+            Some(m) => {
+                let result = signal(m).await;
+                if result.is_err() && label == LOCAL {
+                    runner().await?;
+                }
+                result?;
+                runner().await
+            }
+            None => runner().await,
+        }
+    }
+
+    async fn write_pool_variable(
+        &self,
+        name: &str,
+        value: &str,
+        ours: impl FnOnce(&str) -> bool,
+    ) -> Result<(), GithubError> {
+        let url = variable_url(self.endpoint.scope, &self.endpoint.target, name);
+        let (method, url) = match self.get(url.clone()).await {
+            Ok(v) if v["value"] == value => return Ok(()),
+            Ok(v) if v["value"].as_str().is_some_and(ours) => ("PATCH", url),
+            Ok(_) => {
+                return Err(GithubError::Auth(format!(
+                    "{name} is already in use. Check the repository variable."
+                )))
+            }
+            Err(GithubError::HttpStatus { status: 404, .. }) => (
+                "POST",
+                variables_collection_url(self.endpoint.scope, &self.endpoint.target),
+            ),
+            Err(e) => return Err(e),
+        };
+        let result = self
+            .transport
+            .send(HttpRequest {
+                method: method.into(),
+                url,
+                body: Some(serde_json::json!({"name":name,"value":value}).to_string()),
+                bearer_override: None,
+            })
+            .await?;
+        if !(200..300).contains(&result.status) {
+            return Err(GithubError::HttpStatus {
+                status: result.status,
+                body: format!("Could not set {name}."),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn latest_check(&self) -> Result<Option<CheckRun>, GithubError> {
+        let result = self
+            .get(format!(
+                "{}/actions/workflows/minirunner.yml/runs?per_page=1",
+                self.base()
+            ))
+            .await;
+        let data = match result {
+            Err(GithubError::HttpStatus { status: 404, .. }) => return Ok(None),
+            other => other?,
+        };
+        parse_latest_check(&data)
+    }
+
     pub(crate) fn target(&mut self, name: &str) {
         self.endpoint.target = name.to_owned();
     }
@@ -489,6 +693,14 @@ impl<T: HttpTransport> GithubClient<T> {
     }
 
     pub async fn queue_sample(&self, labels: &[String]) -> Result<QueueSample, GithubError> {
+        self.sample_jobs(labels, false).await
+    }
+
+    pub(crate) async fn sample_jobs(
+        &self,
+        labels: &[String],
+        accept_plain: bool,
+    ) -> Result<QueueSample, GithubError> {
         use std::collections::HashSet;
         let mut runs = HashSet::new();
         let mut jobs = HashSet::new();
@@ -555,13 +767,9 @@ impl<T: HttpTransport> GithubClient<T> {
                     }) {
                         Some(&mut hosted.blacksmith)
                     } else if !has("self-hosted")
-                        && required.iter().any(|v| {
-                            v.as_str().is_some_and(|s| {
-                                crate::config::HOSTED_LABELS
-                                    .iter()
-                                    .any(|label| s.eq_ignore_ascii_case(label))
-                            })
-                        })
+                        && required
+                            .iter()
+                            .any(|v| v.as_str().is_some_and(crate::config::hosted_build_label))
                     {
                         Some(&mut hosted.github)
                     } else {
@@ -575,6 +783,12 @@ impl<T: HttpTransport> GithubClient<T> {
                         }
                     }
                     if job["status"] != "queued" || labels.is_empty() {
+                        continue;
+                    }
+                    // Opt in only to unqualified demand. A job requiring another
+                    // label (e.g. GPU) must never provision a generic runner.
+                    if accept_plain && required.len() == 1 && has("self-hosted") {
+                        jobs.insert(id);
                         continue;
                     }
                     if required.iter().any(|v| {
@@ -648,18 +862,43 @@ impl<T: HttpTransport> GithubClient<T> {
                 let groups = self
                     .get(format!("{base}/actions/runner-groups?per_page=100"))
                     .await?;
-                if let Some(id) = groups["runner_groups"]
-                    .as_array()
-                    .and_then(|list| {
-                        list.iter().find(|g| {
-                            g["allows_public_repositories"] == false
-                                && g["visibility"] == "private"
-                                && (g["default"] == true || g["name"] == "MiniRunner")
-                        })
-                    })
-                    .and_then(|g| g["id"].as_u64())
-                {
-                    return Ok((id, true));
+                let mut default_id = None;
+                for group in groups["runner_groups"].as_array().into_iter().flatten() {
+                    if group["allows_public_repositories"] != false {
+                        continue;
+                    }
+                    let Some(id) = group["id"].as_u64().filter(|id| *id > 0) else {
+                        continue;
+                    };
+                    if group["visibility"] == "private"
+                        && (group["default"] == true || group["name"] == "MiniRunner")
+                    {
+                        return Ok((id, true));
+                    }
+                    // GitHub Free reports its default group as "all" even when
+                    // public repositories are excluded. Enterprise organizations
+                    // can also have internal repositories, so verify the plan.
+                    if group["default"] == true
+                        && group["inherited"] == false
+                        && group["visibility"] == "all"
+                    {
+                        default_id = Some(id);
+                    }
+                }
+                if let Some(id) = default_id {
+                    let org = self.get(base).await?;
+                    if org_plan::verified_free(
+                        &org,
+                        &self.endpoint.target,
+                        self.verify_free_plan_with_gh,
+                    )
+                    .await
+                    {
+                        return Ok((id, true));
+                    }
+                    return Err(GithubError::Auth(
+                        "Could not verify the GitHub Free plan for this default runner group. Check the organization's plan access or configure a private MiniRunner group.".into(),
+                    ));
                 }
             }
         }
@@ -739,6 +978,14 @@ where
             let owner = &repo["owner"];
             let login = owner["login"]
                 .as_str()
+                .filter(|login| {
+                    crate::config::is_github_login(login)
+                        && self
+                            .endpoint
+                            .target
+                            .split_once('/')
+                            .is_some_and(|(expected, _)| expected.eq_ignore_ascii_case(login))
+                })
                 .ok_or_else(|| GithubError::Parse("missing repository owner".into()))?;
             match owner["type"].as_str() {
                 Some("Organization") => billing_usage_url(Scope::Org, login, year, month).unwrap(),
@@ -816,6 +1063,7 @@ impl ReqwestTransport {
             return Err(GithubError::MissingCredentials);
         }
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(12))
             .user_agent("MiniRunner/0.1")
             .build()
@@ -858,23 +1106,57 @@ impl HttpTransport for ReqwestTransport {
     }
 }
 
-pub async fn exchange_installation_token<T: HttpTransport>(
+/// Only legacy single-target setups have no reviewed repository list.
+/// A rejected or invalid scoped request must never fall back to a broader grant.
+fn installation_scope(config: &crate::Config) -> Result<Option<String>, GithubError> {
+    use crate::app_setup::{Plan, MAX_TOKEN_REPOSITORIES};
+    let g = &config.github;
+    if g.app_organization.is_none() && g.repositories.is_empty() {
+        return Ok(None);
+    }
+    if g.scope != Scope::Repo
+        || g.repositories.first() != Some(&g.target)
+        || g.repositories.len() > MAX_TOKEN_REPOSITORIES
+        || !g.private_repos_only
+    {
+        return Err(GithubError::Auth(
+            "Review your selected private repositories in MiniRunner.".into(),
+        ));
+    }
+    let plan = Plan::from_config(config, g.app_organization.unwrap_or(g.app_billing));
+    plan.validate().map_err(GithubError::Auth)?;
+    let names: Vec<_> = plan
+        .repositories
+        .iter()
+        .map(|repo| repo.split_once('/').expect("validated repository").1)
+        .collect();
+    Ok(Some(
+        serde_json::json!({
+            "repositories": names,
+            "permissions": plan.permissions(),
+        })
+        .to_string(),
+    ))
+}
+
+pub(crate) async fn exchange_installation_token<T: HttpTransport>(
     transport: &T,
-    installation_id: &str,
+    config: &crate::Config,
     jwt: &str,
 ) -> Result<(String, u64), GithubError> {
+    let body = installation_scope(config)?;
     let response = transport
         .send(HttpRequest {
             method: "POST".into(),
-            url: installation_token_url(installation_id),
-            body: None,
+            url: installation_token_url(&config.github.installation_id),
+            body,
             bearer_override: Some(jwt.to_string()),
         })
         .await?;
     if response.status >= 300 {
         return Err(GithubError::HttpStatus {
             status: response.status,
-            body: response.body,
+            body: "Could not issue the installation token. Check GitHub App access and selected repositories.".into(),
         });
     }
     parse_installation_token(&response.body)
@@ -975,6 +1257,103 @@ mod tests {
         }
     }
 
+    fn reviewed_config() -> crate::Config {
+        let mut c = crate::Config::default();
+        c.github.app_organization = Some(true);
+        c.github.installation_id = "31".into();
+        c.github.scope = Scope::Repo;
+        c.github.target = "Acme/web".into();
+        c.github.repositories = vec!["Acme/web".into(), "acme/API".into()];
+        c
+    }
+
+    #[tokio::test]
+    async fn runtime_grant_is_limited_to_reviewed_names_and_features() {
+        use serde_json::{json, Value};
+        let mut c = reviewed_config();
+        let api = scripted(Scope::Repo, &[r#"{"token":"scoped"}"#]);
+        let (token, _) = exchange_installation_token(&api.transport, &c, "signed")
+            .await
+            .unwrap();
+        assert_eq!(token, "scoped");
+        let calls = api.transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "POST");
+        assert_eq!(
+            calls[0].url,
+            "https://api.github.com/app/installations/31/access_tokens"
+        );
+        assert_eq!(calls[0].bearer_override.as_deref(), Some("signed"));
+        let body: Value = serde_json::from_str(calls[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({"repositories":["web","API"],"permissions":{
+                "administration":"write","metadata":"read","actions":"read"
+            }})
+        );
+        let permissions = |c: &crate::Config| {
+            let body = installation_scope(c).unwrap().unwrap();
+            let value: Value = serde_json::from_str(&body).unwrap();
+            value["permissions"].clone()
+        };
+        c.router.github_auto = true;
+        let mut auto = body["permissions"].clone();
+        auto["variables"] = json!("write");
+        assert_eq!(permissions(&c), auto);
+        c.router.github_auto = false;
+        c.router.free_pool = Some(crate::config::FreePool::for_owner(false));
+        assert_eq!(permissions(&c), body["permissions"]);
+        c.router.free_pool = Some(crate::config::FreePool::for_owner(true));
+        let mut org = auto.clone();
+        org["organization_administration"] = json!("read");
+        assert_eq!(permissions(&c), org);
+        c.router.free_pool = None;
+        c.router.enabled = true;
+        c.router.publish_state = true;
+        c.github.app_billing = true;
+        assert_eq!(permissions(&c), org);
+    }
+
+    #[tokio::test]
+    async fn invalid_or_denied_scope_never_retries_with_a_full_token() {
+        let legacy = crate::Config::default();
+        assert!(installation_scope(&legacy).unwrap().is_none());
+        let mut c = reviewed_config();
+        let api = scripted(Scope::Repo, &[]);
+        api.transport
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(HttpResponse {
+                status: 422,
+                body: "server details".into(),
+            });
+        let err = exchange_installation_token(&api.transport, &c, "signed")
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains("server details"));
+        for repositories in [
+            vec![],
+            vec!["Acme/web".into(), "other/private".into()],
+            vec!["Acme/web".into(), "Acme/WEB".into()],
+            vec!["acme/wrong".into()],
+            vec!["Acme/web".into(), "acme/..".into()],
+        ] {
+            c.github.repositories = repositories;
+            assert!(exchange_installation_token(&api.transport, &c, "signed")
+                .await
+                .is_err());
+        }
+        c.github.repositories = (0..500).map(|n| format!("Acme/r{n}")).collect();
+        c.github.target = c.github.repositories[0].clone();
+        assert!(installation_scope(&c).unwrap().is_some());
+        c.github.repositories.push("Acme/overflow".into());
+        assert!(exchange_installation_token(&api.transport, &c, "signed")
+            .await
+            .is_err());
+        assert_eq!(api.transport.calls.lock().unwrap().len(), 1);
+    }
+
     fn scripted(scope: Scope, responses: &[&str]) -> GithubClient<Scripted> {
         GithubClient::new(
             Scripted {
@@ -992,6 +1371,237 @@ mod tests {
             GithubEndpoint::new(scope, "acme"),
             2000.,
         )
+    }
+
+    #[tokio::test]
+    async fn pool_reads_org_limits_and_rejects_usage_for_a_different_owner() {
+        let mut api = scripted(
+            Scope::Repo,
+            &[
+                r#"{"budgets":[{"budget_scope":"organization","budget_type":"ProductPricing","budget_product_skus":["actions"],"budget_amount":0,"prevent_further_usage":true}]}"#,
+                r#"{"owner":{"type":"Organization","login":"acme"}}"#,
+                r#"{"usageItems":[{"product":"actions","grossAmount":5.7,"netAmount":0}]}"#,
+                r#"{"owner":{"type":"Organization","login":"someone-else"}}"#,
+            ],
+        );
+        api.target("acme/web");
+        assert!(api.actions_zero_budget().await.unwrap());
+        let usage = api.billing_usage(2026, 12).await.unwrap();
+        assert_eq!(
+            crate::free_pool::github_credit(&usage),
+            crate::free_pool::Check::Ready
+        );
+        assert!(api.billing_usage(2026, 12).await.is_err());
+        let calls = api.transport.calls.lock().unwrap();
+        assert!(calls[0].url.ends_with(
+            "/organizations/acme/settings/billing/budgets?scope=organization&per_page=100"
+        ));
+        assert!(calls[2]
+            .url
+            .ends_with("/organizations/acme/settings/billing/usage/summary?year=2026&month=12"));
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|request| request.method == "GET"));
+    }
+
+    #[tokio::test]
+    async fn free_pool_writes_only_known_labels_and_preserves_foreign_variables() {
+        use crate::free_pool::{BLACKSMITH, GITHUB, LOCAL};
+        let private = r#"{"private":true,"visibility":"private","archived":false,"full_name":"acme/web","default_branch":"main"}"#;
+        let mut api = scripted(
+            Scope::Repo,
+            &[
+                r#"{"private":false}"#,
+                private,
+                r#"{"value":"another-team"}"#,
+                private,
+                r#"{"value":"self-hosted"}"#,
+                private,
+                r#"{"value":"self-hosted"}"#,
+                "{}",
+                private,
+                "{}",
+                "{}",
+            ],
+        );
+        api.target("acme/web");
+        api.transport.responses.lock().unwrap()[9].status = 404;
+        assert!(api.publish_runner("third-party").await.is_err());
+        assert!(api.publish_runner(GITHUB).await.is_err());
+        assert!(api.publish_runner(BLACKSMITH).await.is_err());
+        api.publish_runner(LOCAL).await.unwrap();
+        api.publish_runner(GITHUB).await.unwrap();
+        api.publish_runner(LOCAL).await.unwrap();
+        let calls = api.transport.calls.lock().unwrap();
+        let writes: Vec<_> = calls.iter().filter(|c| c.method != "GET").collect();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].method, "PATCH");
+        assert!(writes[0]
+            .url
+            .ends_with("/repos/acme/web/actions/variables/MINIRUNNER"));
+        assert_eq!(writes[1].method, "POST");
+        for (write, label) in writes.iter().zip([GITHUB, LOCAL]) {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(write.body.as_ref().unwrap()).unwrap(),
+                serde_json::json!({"name":"MINIRUNNER","value":label})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn standby_reclaims_before_waking_and_hands_off_after_reset() {
+        use crate::free_pool::{MacSignal, MacState, GITHUB, LOCAL, MAC_VARIABLE, VARIABLE};
+        let mut cfg = crate::Config::default();
+        cfg.github.scope = Scope::Repo;
+        cfg.github.target = "acme/web".into();
+        cfg.github.repositories = vec![cfg.github.target.clone()];
+        cfg.github.app_organization = Some(true);
+        cfg.github.app_billing = true;
+        cfg.github.app_id = "42".into();
+        cfg.github.installation_id = "11".into();
+        cfg.router.pool_standby = true;
+        assert!(cfg.validate().is_err());
+        cfg.router.free_pool = Some(crate::config::FreePool::for_owner(true));
+        cfg.validate().unwrap();
+        let private = r#"{"private":true,"visibility":"private","archived":false,"full_name":"acme/web","default_branch":"main"}"#;
+        let old = MacSignal::new(&cfg, MacState::Online, 100).unwrap();
+        let previous =
+            serde_json::json!({"value":serde_json::to_string(&old).unwrap()}).to_string();
+        let hosted = r#"{"value":"ubuntu-latest"}"#;
+        for state in [MacState::Online, MacState::Paused, MacState::Offline] {
+            let mac = MacSignal::new(&cfg, state, 133).unwrap();
+            let order = if state == MacState::Offline {
+                [(hosted, VARIABLE), (&*previous, MAC_VARIABLE)]
+            } else {
+                [(&*previous, MAC_VARIABLE), (hosted, VARIABLE)]
+            };
+            let mut api = scripted(Scope::Repo, &[private, order[0].0, "{}", order[1].0, "{}"]);
+            api.target("acme/web");
+            if state != MacState::Online {
+                assert!(api.publish_pool(GITHUB, Some(&mac)).await.is_err());
+            }
+            api.publish_pool(LOCAL, Some(&mac)).await.unwrap();
+            let calls = api.transport.calls.lock().unwrap();
+            let names: Vec<_> = calls
+                .iter()
+                .filter(|c| c.method == "PATCH")
+                .map(|c| c.url.rsplit('/').next().unwrap())
+                .collect();
+            assert_eq!(names, [order[0].1, order[1].1]);
+        }
+        let mut api = scripted(Scope::Repo, &[private, r#"{"value":"foreign"}"#]);
+        api.target("acme/web");
+        assert!(api.publish_pool(GITHUB, Some(&old)).await.is_err());
+        assert!(api
+            .transport
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| c.method == "GET"));
+    }
+
+    #[tokio::test]
+    async fn auto_capacity_is_never_written_to_a_public_or_transferred_repository() {
+        let mut api = scripted(
+            Scope::Repo,
+            &[
+                r#"{"private":false,"visibility":"public","archived":false,"full_name":"acme/web","default_branch":"main"}"#,
+                r#"{"private":true,"visibility":"private","archived":false,"full_name":"acme/moved","default_branch":"main"}"#,
+                r#"{"private":true,"visibility":"private","archived":false,"full_name":"acme/web","default_branch":"main"}"#,
+                "{}",
+            ],
+        );
+        api.target("acme/web");
+        assert!(api.publish_capacity("{}").await.is_err());
+        assert!(api.publish_capacity("{}").await.is_err());
+        assert!(api.publish_capacity("{}").await.is_ok());
+        let requests = api.transport.calls.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| r.method.as_str())
+                .collect::<Vec<_>>(),
+            ["GET", "GET", "GET", "PATCH"]
+        );
+        assert!(requests[3]
+            .url
+            .ends_with("/acme/web/actions/variables/MINIRUNNER_CAPACITY"));
+    }
+
+    #[tokio::test]
+    async fn first_run_links_use_the_selected_private_repository_and_only_get() {
+        let mut api = scripted(
+            Scope::Repo,
+            &[
+                r#"{"private":true,"visibility":"private","archived":false,"full_name":"ACME/web","default_branch":"develop"}"#,
+                r#"{"workflow_runs":[{"id":12,"status":"completed","conclusion":"success"}]}"#,
+                r#"{"workflow_runs":[]}"#,
+                r#"{"private":false,"visibility":"public","archived":false,"full_name":"acme/web","default_branch":"main"}"#,
+                r#"{"private":true,"visibility":"private","archived":false,"full_name":"another/repo","default_branch":"main"}"#,
+            ],
+        );
+        api.target("acme/web");
+        assert_eq!(api.private_branch().await.unwrap(), "develop");
+        assert_eq!(
+            api.latest_check().await.unwrap(),
+            Some(CheckRun {
+                id: 12,
+                status: "success".into()
+            })
+        );
+        assert!(api.latest_check().await.unwrap().is_none());
+        assert!(api.private_branch().await.is_err());
+        assert!(api.private_branch().await.is_err());
+        let requests = api.transport.calls.lock().unwrap();
+        assert!(requests.iter().all(|r| r.method == "GET"));
+        assert_eq!(requests[1].url,"https://api.github.com/repos/acme/web/actions/workflows/minirunner.yml/runs?per_page=1");
+    }
+
+    #[tokio::test]
+    async fn free_default_group_requires_an_explicit_public_block_and_matching_owner() {
+        let groups = r#"{"runner_groups":[{"id":7,"default":true,"inherited":false,"visibility":"all","allows_public_repositories":false}]}"#;
+        let owner = r#"{"login":"Acme","plan":{"name":"free"}}"#;
+        let api = scripted(Scope::Org, &[groups, owner]);
+        assert_eq!(api.private_group().await.unwrap(), 7);
+        assert_eq!(
+            api.transport.calls.lock().unwrap()[1].url,
+            "https://api.github.com/orgs/acme"
+        );
+        for plan in [
+            r#"{"login":"acme","plan":{"name":"enterprise"}}"#,
+            r#"{"login":"other","plan":{"name":"free"}}"#,
+            r#"{"login":"acme"}"#,
+            "{}",
+        ] {
+            assert!(scripted(Scope::Org, &[groups, plan])
+                .private_group()
+                .await
+                .is_err());
+        }
+        for (from, to) in [
+            (
+                r#""allows_public_repositories":false"#,
+                r#""allows_public_repositories":true"#,
+            ),
+            (r#""allows_public_repositories":false"#, r#""other":false"#),
+            (r#""visibility":"all""#, r#""visibility":"selected""#),
+            (r#""inherited":false"#, r#""inherited":true"#),
+            (r#""default":true"#, r#""default":false"#),
+            (r#""id":7"#, r#""id":0"#),
+        ] {
+            let modified = groups.replace(from, to);
+            let api = scripted(Scope::Org, &[&modified, owner]);
+            assert!(api.private_group().await.is_err());
+            assert_eq!(api.transport.calls.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_private_group_takes_priority_over_the_free_default() {
+        let groups = r#"{"runner_groups":[{"id":1,"default":true,"inherited":false,"visibility":"all","allows_public_repositories":false},{"id":2,"name":"MiniRunner","visibility":"private","allows_public_repositories":false}]}"#;
+        let api = scripted(Scope::Org, &[groups]);
+        assert_eq!(api.private_group().await.unwrap(), 2);
+        assert_eq!(api.transport.calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

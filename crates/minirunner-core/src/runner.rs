@@ -1,8 +1,8 @@
 //! Runner fleet planning and command builders.
 //!
-//! Registration is JIT-only and ephemeral. There is no long-lived registration token
-//! path: public repositories must not be able to land a job on this machine, and each
-//! job's `_work` directory is wiped when the runner exits. In-flight jobs are never killed.
+//! Automatic mode requests JIT registrations. Fixed mode restarts persistent
+//! listeners from read-only identity volumes. Both use disposable work directories
+//! for each listener lifetime. A busy listener must finish before shutdown.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -107,6 +107,12 @@ pub struct MacosLaunch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchPlan {
     Linux(LinuxLaunch),
+    Fixed {
+        linux: LinuxLaunch,
+        identity: crate::fixed::Identity,
+        storage_id: String,
+        repositories: Vec<crate::fixed::RepositoryRef>,
+    },
     Macos(MacosLaunch),
 }
 
@@ -255,9 +261,12 @@ fn tool_dirs(path: &std::ffi::OsStr, home: Option<PathBuf>, docker: bool) -> Vec
     if docker {
         if let Some(home) = home.filter(|dir| dir.is_absolute()) {
             dirs.push(home.join(".docker/bin"));
+            dirs.push(home.join(".orbstack/bin"));
+            dirs.push(home.join("Applications/OrbStack.app/Contents/MacOS/xbin"));
             dirs.push(home.join("Applications/Docker.app/Contents/Resources/bin"));
         }
         dirs.push("/Applications/Docker.app/Contents/Resources/bin".into());
+        dirs.push("/Applications/OrbStack.app/Contents/MacOS/xbin".into());
     }
     dirs.retain(|dir| std::env::join_paths([dir]).is_ok());
     dirs
@@ -301,6 +310,39 @@ pub fn docker_command(program: &str) -> Command {
     docker_with_dirs(program, &search_dirs(true))
 }
 
+// Read stdout concurrently so a long container list cannot fill the pipe.
+// Only the short-lived diagnostic client is terminated on timeout.
+pub fn read_tool(command: &mut Command, seconds: u64) -> Option<String> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || std::io::read_to_string(stdout));
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    reader.join().ok()?.ok()
+                } else {
+                    None
+                }
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 pub fn docker_args(runtime: LinuxRuntime, args: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(context) = runtime.docker_context() {
@@ -314,12 +356,16 @@ pub fn docker_args(runtime: LinuxRuntime, args: &[&str]) -> Vec<String> {
 impl Spawner for CommandSpawner {
     fn spawn(&mut self, plan: &LaunchPlan) -> Result<Spawned, RunnerError> {
         let dir = match plan {
-            LaunchPlan::Linux(l) => &l.work_dir,
+            LaunchPlan::Linux(l) | LaunchPlan::Fixed { linux: l, .. } => &l.work_dir,
             LaunchPlan::Macos(m) => &m.work_dir,
         };
-        install_hooks(dir)?;
+        if let LaunchPlan::Fixed { repositories, .. } = plan {
+            install_fixed_hooks(dir, repositories)?;
+        } else {
+            install_hooks(dir)?;
+        }
         match plan {
-            LaunchPlan::Linux(linux) => {
+            LaunchPlan::Linux(linux) | LaunchPlan::Fixed { linux, .. } => {
                 for (host, _) in cache_mounts(&linux.cache_root) {
                     std::fs::create_dir_all(host)?;
                 }
@@ -327,6 +373,41 @@ impl Spawner for CommandSpawner {
                 if let Some(context) = linux.runtime.docker_context() {
                     args.push("--context".into());
                     args.push(context.into());
+                }
+                if let LaunchPlan::Fixed {
+                    identity,
+                    storage_id,
+                    ..
+                } = plan
+                {
+                    let label =
+                        format!(r#"{{{{index .Labels "{}"}}}}"#, crate::fixed::VOLUME_LABEL);
+                    let check = read_tool(
+                        docker_command(&self.docker_bin).args(&args).args([
+                            "volume",
+                            "inspect",
+                            "--format",
+                            &label,
+                            &identity.volume(),
+                        ]),
+                        5,
+                    );
+                    if !identity.valid() || check.is_none_or(|label| label.trim() != storage_id) {
+                        return Err(RunnerError::Spawn(
+                            "Missing fixed runner volume. Check Docker and reopen setup.".into(),
+                        ));
+                    }
+                    args.extend(fixed_run_args(linux, identity));
+                    let handle = read_tool(docker_command(&self.docker_bin).args(args), 120)
+                        .map(|output| output.trim().to_owned())
+                        .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or_else(|| {
+                            RunnerError::Spawn(
+                                "Could not start a fixed listener. Check Docker and file sharing."
+                                    .into(),
+                            )
+                        })?;
+                    return Ok(Spawned { handle });
                 }
                 args.extend(docker_run_args(linux));
                 let output = docker_command(&self.docker_bin)
@@ -421,11 +502,12 @@ impl Spawner for CommandSpawner {
                     StopMode::Kill => vec![action, worker.handle.as_str()],
                 };
                 let name = &worker.handle;
-                let status = docker_command(&self.docker_bin)
-                    .args(docker_args(worker.runtime, &args))
-                    .status()
-                    .map_err(|err| RunnerError::Spawn(err.to_string()))?;
-                if !status.success() {
+                if read_tool(
+                    docker_command(&self.docker_bin).args(docker_args(worker.runtime, &args)),
+                    40,
+                )
+                .is_none()
+                {
                     return Err(RunnerError::Spawn(format!(
                         "docker {action} failed for {name}"
                     )));
@@ -490,8 +572,8 @@ impl Spawner for CommandSpawner {
         match worker.os {
             WorkerOs::Linux => {
                 let name = &worker.handle;
-                let output = docker_command(&self.docker_bin)
-                    .args(docker_args(
+                let output = read_tool(
+                    docker_command(&self.docker_bin).args(docker_args(
                         worker.runtime,
                         &[
                             "container",
@@ -502,15 +584,11 @@ impl Spawner for CommandSpawner {
                             "--format",
                             "{{.State}}",
                         ],
-                    ))
-                    .output();
-                match output {
-                    Ok(out) if out.status.success() => !matches!(
-                        String::from_utf8_lossy(&out.stdout).trim(),
-                        "" | "exited" | "dead"
-                    ),
-                    _ => true,
-                }
+                    )),
+                    5,
+                );
+                // Losing contact with Docker is not evidence of a stopped job.
+                output.is_none_or(|state| !matches!(state.trim(), "" | "exited" | "dead"))
             }
             WorkerOs::Macos => pid_alive(&worker.handle),
         }
@@ -592,6 +670,84 @@ touch claimed/finished
     Ok(())
 }
 
+// A persistent listener must relinquish the claim for every subsequent job.
+// The completion hook runs just before the listener reports its result.
+fn install_fixed_hooks(
+    work: &Path,
+    approved: &[crate::fixed::RepositoryRef],
+) -> Result<(), RunnerError> {
+    install_hooks(work)?;
+    let mut allowed = String::new();
+    for r in approved {
+        if r.id == 0 || crate::fixed::repository(&r.name).as_ref() != Ok(&r.name) {
+            return Err(RunnerError::Spawn(
+                "Invalid repository in the fixed runner allowlist.".into(),
+            ));
+        }
+        allowed.push_str(&format!("{} {}\n", r.id, r.name));
+    }
+    std::fs::write(hook_dir(work).join("approved"), allowed)?;
+    std::fs::write(
+        hook_dir(work).join("start.sh"),
+        r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+mkdir claimed
+if [ -d suspended ]; then
+  rmdir claimed
+  echo "MiniRunner stopped accepting jobs. Check GitHub access and resume before retrying." >&2
+  exit 1
+fi
+if ! grep -Fixq -- "${GITHUB_REPOSITORY_ID:-} ${GITHUB_REPOSITORY:-}" approved; then
+  rmdir claimed
+  echo "MiniRunner did not approve this repository. Review the connection." >&2
+  exit 1
+fi
+printf '%.160s' "$GITHUB_REPOSITORY" > claimed/repository
+printf '%.256s' "${GITHUB_JOB:-job}" > claimed/job
+"#,
+    )?;
+    std::fs::write(
+        hook_dir(work).join("finish.sh"),
+        r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+test -f claimed/job || exit 0
+touch completed
+rm -f claimed/job claimed/repository
+rmdir claimed
+"#,
+    )?;
+    Ok(())
+}
+
+// A persistent listener can be assigned another job between the completion
+// hook and docker stop. Refuse the new start before any workflow steps run.
+pub(crate) fn suspend_fixed(worker: &Worker, suspend: bool) -> std::io::Result<()> {
+    let marker = hook_dir(&worker.work_dir).join("suspended");
+    if suspend {
+        match std::fs::create_dir(&marker) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && marker.is_dir() => Ok(()),
+            result => result,
+        }
+    } else {
+        match std::fs::remove_dir(marker) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
+pub(crate) fn completing(worker: &Worker) -> bool {
+    hook_dir(&worker.work_dir)
+        .join("completed")
+        .metadata()
+        .and_then(|info| info.modified())
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < 8)
+}
+
 // A single atomic mkdir arbitrates job start vs idle shutdown.
 struct StopFence(PathBuf);
 impl StopFence {
@@ -611,22 +767,28 @@ impl Drop for StopFence {
     }
 }
 
-pub fn hook_status(worker: &Worker) -> Option<(String, bool)> {
+fn claim_field(path: &Path) -> String {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let dir = hook_dir(&worker.work_dir).join("claimed");
-    if !dir.exists() {
-        return None;
-    }
-    let mut name = String::new();
+    let mut value = String::new();
     if let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(dir.join("job"))
+        .open(path)
     {
-        let _ = file.take(256).read_to_string(&mut name);
+        let _ = file.take(256).read_to_string(&mut value);
     }
-    Some((name, dir.join("finished").exists()))
+    value
+}
+
+pub(crate) fn claimed_repository(worker: &Worker) -> String {
+    claim_field(&hook_dir(&worker.work_dir).join("claimed/repository"))
+}
+
+pub fn hook_status(worker: &Worker) -> Option<(String, bool)> {
+    let dir = hook_dir(&worker.work_dir).join("claimed");
+    dir.exists()
+        .then(|| (claim_field(&dir.join("job")), dir.join("finished").exists()))
 }
 
 pub fn cache_mounts(root: &Path) -> Vec<(PathBuf, String)> {
@@ -687,13 +849,13 @@ pub fn macos_cache_env(root: &Path) -> Vec<(String, String)> {
     ]
 }
 
-pub fn docker_run_args(plan: &LinuxLaunch) -> Vec<String> {
+fn listener_args(plan: &LinuxLaunch, name: &str) -> Vec<String> {
     let mut args = vec![
         "run".into(),
         "-d".into(),
         "--rm".into(),
         "--name".into(),
-        format!("minirunner-{}", plan.worker_id),
+        format!("minirunner-{name}"),
         "--platform".into(),
         plan.platform.clone(),
         "--memory".into(),
@@ -724,6 +886,36 @@ pub fn docker_run_args(plan: &LinuxLaunch) -> Vec<String> {
     for (key, value) in hook_env(Path::new("/opt/minirunner")) {
         args.extend(["-e".into(), format!("{key}={value}")]);
     }
+    args
+}
+
+pub(crate) const FIXED_START: &str = r#"
+umask 077
+cp /identity/.runner /identity/.credentials /identity/.credentials_rsaparams .
+export RUNNER_MANUALLY_TRAP_SIG=1
+exec ./run.sh
+"#;
+
+fn fixed_run_args(plan: &LinuxLaunch, identity: &crate::fixed::Identity) -> Vec<String> {
+    // The Docker name is stable even if two supervisors try to launch the same identity.
+    let mut args = listener_args(plan, &identity.name());
+    args.extend([
+        "--mount".into(),
+        format!(
+            "type=volume,source={},target=/identity,readonly",
+            identity.volume()
+        ),
+        "--entrypoint".into(),
+        "/bin/bash".into(),
+        plan.image.clone(),
+        "-euc".into(),
+        FIXED_START.into(),
+    ]);
+    args
+}
+
+pub fn docker_run_args(plan: &LinuxLaunch) -> Vec<String> {
+    let mut args = listener_args(plan, &plan.worker_id);
     args.push(plan.image.clone());
     args.push("./run.sh".into());
     args.push("--jitconfig".into());
@@ -874,7 +1066,7 @@ mod recovery;
 
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
-mod smoke;
+pub(crate) mod smoke;
 
 #[cfg(test)]
 mod tests {
@@ -923,6 +1115,15 @@ mod tests {
         );
         assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
         assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
+        assert!(dirs.contains(&home.path().join(".orbstack/bin")));
+        assert!(dirs.contains(
+            &home
+                .path()
+                .join("Applications/OrbStack.app/Contents/MacOS/xbin")
+        ));
+        assert!(dirs.contains(&PathBuf::from(
+            "/Applications/OrbStack.app/Contents/MacOS/xbin"
+        )));
         assert!(!dirs.contains(&PathBuf::from(".")));
         assert!(executable(&dirs, "docker-credential-fake").is_none());
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1029,6 +1230,58 @@ mod tests {
     }
 
     #[test]
+    fn fixed_hooks_are_repeatable_and_share_the_idle_shutdown_fence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = worker("w1", WorkerState::Idle, WorkerOs::Linux, 1);
+        w.work_dir = tmp.path().join("_work");
+        install_fixed_hooks(
+            &w.work_dir,
+            &[crate::fixed::RepositoryRef {
+                id: 11,
+                name: "acme/web".into(),
+            }],
+        )
+        .unwrap();
+        let run = |file: &str, job: &str| {
+            Command::new(hook_dir(&w.work_dir).join(file))
+                .env(
+                    "GITHUB_REPOSITORY_ID",
+                    if job == "recreated" { "99" } else { "11" },
+                )
+                .env(
+                    "GITHUB_REPOSITORY",
+                    if job == "foreign" {
+                        "other/web"
+                    } else {
+                        "Acme/Web"
+                    },
+                )
+                .env("GITHUB_JOB", job)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        suspend_fixed(&w, true).unwrap();
+        assert!(!run("start.sh", "suspended"));
+        assert!(hook_status(&w).is_none());
+        suspend_fixed(&w, false).unwrap();
+        for rejected in ["recreated", "foreign"] {
+            assert!(!run("start.sh", rejected));
+            assert!(hook_status(&w).is_none());
+        }
+        for job in ["build", "test", "lint"] {
+            assert!(run("start.sh", job));
+            assert_eq!(hook_status(&w), Some((job.into(), false)));
+            assert!(StopFence::claim(&w).is_err());
+            assert!(run("finish.sh", job));
+            assert!(hook_status(&w).is_none() && completing(&w));
+            let _fence = StopFence::claim(&w).unwrap();
+            assert!(!run("start.sh", "blocked"));
+        }
+    }
+
+    #[test]
     fn hook_arbitrates_stop_and_preserves_finished_job_until_exit() {
         let temp = tempfile::tempdir().unwrap();
         let mut w = worker("w1", WorkerState::Idle, WorkerOs::Linux, 1);
@@ -1054,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Colima or Docker Desktop and the official runner image"]
+    #[ignore = "requires Colima, OrbStack or Docker Desktop and the official runner image"]
     fn docker_mounts_and_hooks() {
         let (runtime, temp) = smoke::environment();
         let root = temp.path().canonicalize().unwrap();
@@ -1164,6 +1417,8 @@ GITHUB_JOB=smoke "$ACTIONS_RUNNER_HOOK_JOB_STARTED"
             labels: vec![],
         };
         assert!(docker_run_args(&linux).contains(&"com.minirunner.runtime=docker".into()));
+        linux.runtime = LinuxRuntime::OrbStack;
+        assert!(docker_run_args(&linux).contains(&"com.minirunner.runtime=orbstack".into()));
         linux.runtime = LinuxRuntime::Colima;
         assert!(docker_run_args(&linux).contains(&"com.minirunner.runtime=colima".into()));
     }

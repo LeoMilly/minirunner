@@ -1,0 +1,17 @@
+{
+  "name": "minirunner-standby",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.19.0" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "wrangler deploy --dry-run --outdir dist && node test/runtime.mjs"
+  },
+  "dependencies": {
+    "@octokit/auth-app": "8.3.1"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261217.1",
+    "wrangler": "4.176.2"
+  }
+}

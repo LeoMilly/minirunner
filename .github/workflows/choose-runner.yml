@@ -1,0 +1,64 @@
+name: MiniRunner Auto
+on:
+  workflow_call:
+    inputs:
+      job_count:
+        description: Number of independent shards
+        type: number
+        default: 1
+    outputs:
+      runner:
+        description: Selected label for a single job
+        value: ${{ jobs.route.outputs.runner }}
+      matrix:
+        description: JSON matrix with a runner and shard number per job
+        value: ${{ jobs.route.outputs.matrix }}
+      reason:
+        description: How MiniRunner chose the runner
+        value: ${{ jobs.route.outputs.reason }}
+
+# GitHub-hosted minutes may be billed for this check and overflow builds.
+# No checkout, long-lived secrets, usage lookup or shared reservations.
+permissions: {}
+jobs:
+  route:
+    if: github.event.repository.private
+    runs-on: ubuntu-slim
+    timeout-minutes: 1
+    permissions: {}
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+      matrix: ${{ steps.pick.outputs.matrix }}
+      reason: ${{ steps.pick.outputs.reason }}
+    steps:
+      - id: pick
+        uses: actions/github-script@v8
+        env:
+          CAPACITY: ${{ vars.MINIRUNNER_CAPACITY }}
+          MAC_LABEL: "minirunner-linux"
+          JOB_COUNT: ${{ inputs.job_count }}
+        with:
+          script: |
+            const count = Number(process.env.JOB_COUNT)
+            if (!Number.isInteger(count) || count < 1 || count > 256) throw Error('Choose 1–256 shards.')
+            const mac = process.env.MAC_LABEL
+            const now = Math.floor(Date.now() / 1000)
+            let state
+            try { state = JSON.parse(process.env.CAPACITY) } catch {}
+            if (state?.version !== 1 || state.mac_label !== mac ||
+                typeof state.offline !== 'boolean' ||
+                !Number.isSafeInteger(state.free_slots) || state.free_slots < 0 || state.free_slots > 8 ||
+                !Number.isSafeInteger(state.updated_at) || state.updated_at <= 0 || state.updated_at > now + 5) {
+              throw Error('Check GitHub Auto in MiniRunner. Wait for MINIRUNNER_CAPACITY and verify the local label.')
+            }
+            const offline = state.offline || now - state.updated_at > 90
+            const local = offline ? 0 : Math.min(count, state.free_slots)
+            const include = Array.from({length: count}, (_, shard) => ({
+              shard, runner: shard < local ? mac : 'ubuntu-latest'
+            }))
+            const reason = (offline ? 'Mac offline or signal expired. ' : '') +
+              local + ' on this Mac, ' + (count - local) + ' on GitHub.'
+            core.info(reason)
+            core.setOutput('runner', include[0].runner)
+            core.setOutput('matrix', JSON.stringify({include}))
+            core.setOutput('reason', reason)

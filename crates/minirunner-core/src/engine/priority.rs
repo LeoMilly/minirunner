@@ -193,7 +193,7 @@ impl lifecycle::Fleet {
                 wait: requested
                     .and_then(|at| now.checked_sub(at))
                     .is_some_and(|age| age < u64::from(policy.retry_seconds)),
-                local: if active && policy.mac_enabled {
+                local: if active && policy.mac_enabled && !self.docker_unavailable {
                     available
                 } else {
                     0

@@ -3,10 +3,12 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 use thiserror::Error;
+
+pub mod pressure;
 
 pub const LOG_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
@@ -265,16 +267,37 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 pub fn apply_deletions(root: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>, CacheError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if root.is_symlink() {
+        return Err(CacheError::UnsafePath(root.display().to_string()));
+    }
     fs::create_dir_all(root)?;
     let root_canon = root.canonicalize()?;
     let mut deleted = Vec::new();
     for path in paths {
-        if !path_within_root(&root_canon, path) && !path_within_root(root, path) {
+        let relative = path
+            .strip_prefix(root)
+            .or_else(|_| path.strip_prefix(&root_canon))
+            .map_err(|_| CacheError::UnsafePath(path.display().to_string()))?;
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
             return Err(CacheError::UnsafePath(path.display().to_string()));
         }
-        if path.exists() {
+        if path.try_exists()? {
             let canon = path.canonicalize()?;
-            if !path_within_root(&root_canon, &canon) {
+            if canon != root_canon.join(relative)
+                || path.is_symlink()
+                || is_ephemeral_work_path(relative)
+                || path
+                    .ancestors()
+                    .take_while(|p| p.starts_with(root))
+                    .any(locked_marker)
+            {
                 return Err(CacheError::UnsafePath(path.display().to_string()));
             }
             if canon.is_dir() {
@@ -292,7 +315,10 @@ pub fn scan_cache_dir(
     root: &Path,
     locked_prefixes: &[PathBuf],
 ) -> Result<Vec<CacheRecord>, CacheError> {
-    if !root.exists() {
+    if root.is_symlink() {
+        return Err(CacheError::UnsafePath(root.display().to_string()));
+    }
+    if !root.try_exists()? || locked_marker(root) {
         return Ok(Vec::new());
     }
     let mut records = Vec::new();
@@ -300,7 +326,7 @@ pub fn scan_cache_dir(
     for category in categories {
         let category = category?;
         let category_path = category.path();
-        if category_path.is_symlink() || !category_path.is_dir() {
+        if category_path.is_symlink() || !category_path.is_dir() || locked_marker(&category_path) {
             continue;
         }
         if category_path
@@ -313,10 +339,13 @@ pub fn scan_cache_dir(
         let mut saw_child = false;
         for child in children {
             let child = child?;
-            if child.path().is_symlink() {
+            saw_child = true;
+            if child.file_type()?.is_symlink()
+                || child.file_name() == "_work"
+                || child.file_name() == "work"
+            {
                 continue;
             }
-            saw_child = true;
             records.push(record_for(&child.path(), locked_prefixes)?);
         }
         if !saw_child {
@@ -326,72 +355,62 @@ pub fn scan_cache_dir(
     Ok(records)
 }
 
+fn locked_marker(path: &Path) -> bool {
+    path.is_dir()
+        && !path
+            .join(".minirunner-active")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+// Collect size, age and locks in a single walk. A lock or workspace at any
+// depth protects the entire unit. Directory symlinks never extend the scan.
 fn record_for(path: &Path, locked_prefixes: &[PathBuf]) -> Result<CacheRecord, CacheError> {
-    Ok(CacheRecord {
+    use std::os::unix::fs::MetadataExt;
+    let dev = path.symlink_metadata()?.dev();
+    let mut record = CacheRecord {
         kind: classify_path(path),
-        size_bytes: directory_size(path)?,
-        last_access_unix: latest_mtime(path),
-        locked: is_locked(path, locked_prefixes),
-        path: path.to_path_buf(),
-    })
-}
-
-fn is_locked(path: &Path, locked_prefixes: &[PathBuf]) -> bool {
-    if path.join(".minirunner-active").exists() {
-        return true;
-    }
-    locked_prefixes
-        .iter()
-        .any(|prefix| path.starts_with(prefix) || prefix.starts_with(path))
-}
-
-fn directory_size(path: &Path) -> Result<u64, CacheError> {
-    if path.is_file() {
-        return Ok(path.metadata()?.len());
-    }
-    let mut total = 0;
-    let mut stack = vec![path.to_path_buf()];
+        size_bytes: 0,
+        last_access_unix: 0,
+        locked: locked_prefixes
+            .iter()
+            .any(|prefix| path.starts_with(prefix) || prefix.starts_with(path)),
+        path: path.to_owned(),
+    };
+    let mut stack = vec![path.to_owned()];
     while let Some(current) = stack.pop() {
-        if current.is_symlink() {
+        if current
+            .file_name()
+            .is_some_and(|name| name == ".minirunner-active" || name == "_work")
+        {
+            record.locked = true;
             continue;
         }
-        if current.is_file() {
-            total += current.metadata()?.len();
+        let meta = current.symlink_metadata()?;
+        if meta.dev() != dev {
+            record.locked = true;
             continue;
         }
-        for entry in fs::read_dir(&current)? {
-            stack.push(entry?.path());
+        if meta.is_symlink() {
+            continue;
+        }
+        record.last_access_unix = record.last_access_unix.max(
+            meta.modified()?
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        );
+        if meta.is_file() {
+            record.size_bytes = record.size_bytes.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            for entry in fs::read_dir(current)? {
+                stack.push(entry?.path());
+            }
+        } else {
+            record.locked = true;
         }
     }
-    Ok(total)
-}
-
-fn latest_mtime(path: &Path) -> u64 {
-    fn walk(path: &Path, latest: &mut SystemTime) {
-        if path.is_symlink() {
-            return;
-        }
-        if let Ok(metadata) = path.metadata() {
-            if let Ok(modified) = metadata.modified() {
-                if modified > *latest {
-                    *latest = modified;
-                }
-            }
-        }
-        if path.is_dir() {
-            if let Ok(entries) = fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    walk(&entry.path(), latest);
-                }
-            }
-        }
-    }
-    let mut latest = UNIX_EPOCH;
-    walk(path, &mut latest);
-    latest
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -531,6 +550,29 @@ mod tests {
         let target = root.join("pnpm/keep");
         apply_deletions(&root, std::slice::from_ref(&target)).unwrap();
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn cannot_redirect_cleanup_into_a_live_cache_or_workspace() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let live = root.join("repo-a/linux");
+        fs::create_dir_all(live.join("pnpm")).unwrap();
+        fs::write(live.join("pnpm/.minirunner-active"), b"job").unwrap();
+        let alias = root.join("repo-a/macos");
+        symlink(&live, &alias).unwrap();
+        let work = root.join("repo-b/linux/_work");
+        fs::create_dir_all(&work).unwrap();
+        let records = scan_cache_dir(&root, &[]).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|r| r.locked));
+        assert!(apply_deletions(&root, &[alias]).is_err());
+        assert!(apply_deletions(&root, std::slice::from_ref(&work)).is_err());
+        assert!(live.is_dir() && work.is_dir());
+        let linked_root = dir.path().join("shortcut");
+        symlink(&root, &linked_root).unwrap();
+        assert!(scan_cache_dir(&linked_root, &[]).is_err());
     }
 
     #[test]

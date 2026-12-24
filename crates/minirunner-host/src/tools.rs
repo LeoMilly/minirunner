@@ -49,6 +49,7 @@ impl Tools {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Package {
     Colima,
+    OrbStack,
     Docker,
     Desktop,
     Compose,
@@ -58,8 +59,9 @@ pub enum Package {
 }
 
 impl Package {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Colima,
+        Self::OrbStack,
         Self::Docker,
         Self::Desktop,
         Self::Compose,
@@ -72,6 +74,7 @@ impl Package {
         match self {
             Self::Tailscale => "Tailscale (macOS)",
             Self::Colima => "Colima",
+            Self::OrbStack => "OrbStack",
             Self::Docker => "Docker CLI",
             Self::Desktop => "Docker Desktop",
             Self::Compose => "Docker Compose",
@@ -84,6 +87,7 @@ impl Package {
         match self {
             Self::Tailscale => "https://formulae.brew.sh/cask/tailscale-app",
             Self::Colima => "https://formulae.brew.sh/formula/colima",
+            Self::OrbStack => "https://formulae.brew.sh/cask/orbstack",
             Self::Docker => "https://formulae.brew.sh/formula/docker",
             Self::Desktop => "https://formulae.brew.sh/cask/docker-desktop",
             Self::Compose => "https://formulae.brew.sh/formula/docker-compose",
@@ -96,6 +100,7 @@ impl Package {
         match self {
             Self::Tailscale => "brew install --cask tailscale-app",
             Self::Colima => "brew install colima",
+            Self::OrbStack => "brew install --cask orbstack",
             Self::Docker => "brew install docker",
             Self::Desktop => "brew install --cask docker-desktop",
             Self::Compose => "brew install docker-compose",
@@ -112,14 +117,18 @@ impl Package {
         wants_compose: bool,
         helper: HelperStatus,
     ) -> bool {
-        // Desktop bundles its own CLI and plugins. Recheck after installing it.
-        if self != Self::Tailscale && runtime == LinuxRuntime::Docker && !facts.desktop.installed {
-            return self == Self::Desktop;
+        // Both Mac apps bundle the CLI and plugins. Recheck after first launch.
+        if self != Self::Tailscale && !facts.status(runtime).installed {
+            match runtime {
+                LinuxRuntime::OrbStack => return self == Self::OrbStack,
+                LinuxRuntime::Docker => return self == Self::Desktop,
+                LinuxRuntime::Colima => {}
+            }
         }
         match self {
             Self::Colima => runtime == LinuxRuntime::Colima && !facts.colima.installed,
             Self::Docker => !facts.docker_cli,
-            Self::Desktop => false,
+            Self::Desktop | Self::OrbStack => false,
             Self::Tailscale => !tools.tailscale,
             Self::Compose => wants_compose && !tools.compose_installed,
             Self::Buildx => !tools.buildx_installed,
@@ -182,6 +191,28 @@ mod tests {
                 .source()
                 .ends_with(pkg.command().split_whitespace().last().unwrap()));
         }
+    }
+
+    #[test]
+    fn installing_orbstack_only_requests_the_bundle() {
+        let packages = Package::ALL
+            .into_iter()
+            .filter(|p| {
+                p.offered(
+                    LinuxRuntime::OrbStack,
+                    Runtimes::default(),
+                    Tools {
+                        tailscale: true,
+                        ..Default::default()
+                    },
+                    true,
+                    HelperStatus::Missing,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(packages, [Package::OrbStack]);
+        assert!(dispatch(&packages, |s| s
+            .ends_with("; brew install --cask orbstack)")));
     }
 
     #[test]

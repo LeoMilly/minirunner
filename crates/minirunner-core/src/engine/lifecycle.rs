@@ -7,10 +7,23 @@ use std::fs::{self, File};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod fixed;
+
 pub type Fleet = Engine<CommandSpawner, OnDemandJit>;
 
+/// A subprocess being spawned concurrently can temporarily inherit the open
+/// file description until exec. Release the lock before closing our handle.
+#[must_use = "hold the supervisor lock until the control loop exits"]
+pub struct SupervisorLock(File);
+
+impl Drop for SupervisorLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Fleet {
-    pub fn acquire(&mut self) -> Result<File, String> {
+    pub fn acquire(&mut self) -> Result<SupervisorLock, String> {
         let lock =
             File::create(self.work_root.join(".supervisor.lock")).map_err(|e| e.to_string())?;
         lock.try_lock().map_err(|e| {
@@ -30,6 +43,7 @@ impl Fleet {
                         .all(|c| c.is_ascii_alphanumeric() || c == b'-')
                     || worker.work_dir != self.work_root.join(&worker.id).join("_work")
                     || worker.registration.is_none()
+                    || !fixed::matches_config(&self.config, worker)
                 {
                     return Err("invalid saved worker".into());
                 }
@@ -37,8 +51,11 @@ impl Fleet {
             }
             self.workers = saved;
         }
+        if let Err(error) = self.recover_fixed() {
+            self.note_publish_failure(error);
+        }
         self.manual_pause = self.work_root.join("paused").exists();
-        Ok(lock)
+        Ok(SupervisorLock(lock))
     }
 
     pub fn begin_shutdown(&mut self) {
@@ -51,9 +68,13 @@ impl Fleet {
         fs::rename(temp, self.work_root.join("snapshot.json"))
     }
 
+    pub fn supervisor_running(&self) -> bool {
+        File::open(self.work_root.join(".supervisor.lock"))
+            .is_ok_and(|lock| matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    }
+
     pub fn daemon_snapshot(&self) -> Option<Snapshot> {
-        let lock = File::open(self.work_root.join(".supervisor.lock")).ok()?;
-        if !matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        if !self.supervisor_running() {
             return None;
         }
         let mut snapshot: Snapshot =
@@ -67,11 +88,30 @@ impl Fleet {
             snapshot.hosted_jobs = None;
             snapshot.local_queued = None;
         }
+        if let Some(decision) = &mut snapshot.free_pool {
+            decision.expire(now, snapshot.hosted_jobs.is_some());
+        }
+        // The UI writes this marker immediately. Keep the active job list
+        // while the background process catches up on the next poll.
+        let paused = self.work_root.join("paused").exists();
+        if paused != snapshot.manual_pause && !snapshot.draining {
+            snapshot.manual_pause = paused;
+            snapshot.paused = paused
+                || snapshot
+                    .pause_reason
+                    .as_deref()
+                    .is_some_and(|s| s != "manual");
+            snapshot.free_slots = 0;
+        }
         Some(snapshot)
     }
 
     pub fn reload_controls(&mut self, config: Config) -> Result<bool, String> {
-        self.manual_pause = self.work_root.join("paused").exists();
+        let paused = self.work_root.join("paused").exists();
+        if paused != self.manual_pause && self.config.router.pool_standby {
+            self.request_sync();
+        }
+        self.manual_pause = paused;
         if config == self.config {
             return Ok(false);
         }
@@ -81,18 +121,37 @@ impl Fleet {
     }
 
     pub fn check_transition(&self, config: &Config) -> Result<(), String> {
-        if !self.workers.is_empty()
-            && (self.config.github != config.github
-                || self.config.runners.os_mode != config.runners.os_mode
-                || self.config.local_label() != config.local_label()
-                || self.config.cache_root() != config.cache_root()
-                || !config.onboarding_completed)
-        {
-            return Err("Pause and wait for all runners to exit before changing the target, labels, OS or cache".into());
+        let fixed = self.config.is_fixed() || config.is_fixed();
+        let change = self.config.github != config.github
+            || self.config.runners.os_mode != config.runners.os_mode
+            || self.config.local_label() != config.local_label()
+            || self.config.cache_root() != config.cache_root()
+            || self.config.runners.linux_runtime != config.runners.linux_runtime
+            || !config.onboarding_completed;
+        if !change {
+            return Ok(());
+        }
+        // A UI without the daemon lock may have an empty in-memory fleet while
+        // the saved listeners are still serving jobs. Never strand those IDs.
+        let saved_active = if fixed {
+            match fs::read(self.work_root.join("fleet.json")) {
+                Ok(data) => !serde_json::from_slice::<Vec<Worker>>(&data)
+                    .map_err(|_| "Invalid saved runner state.")?
+                    .is_empty(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.to_string()),
+            }
+        } else {
+            false
+        };
+        if !self.workers.is_empty() || saved_active {
+            return Err("Pause and wait for all runners to exit before changing the target, labels, OS, Docker engine or cache".into());
         }
         Ok(())
     }
+}
 
+impl<S: Spawner, J: JitSource> Engine<S, J> {
     fn persist(&self) -> std::io::Result<()> {
         let tmp = self.work_root.join("fleet.tmp");
         fs::write(&tmp, serde_json::to_vec(&self.workers)?)?;
@@ -130,6 +189,9 @@ pub async fn cycle<T: HttpTransport>(
     mut client: Result<GithubClient<T>, String>,
     sample: Sample,
 ) -> Result<Option<(RouterPayload, PublishReason)>, String> {
+    if config.is_fixed() {
+        return Err("Use the fixed runner lifecycle for this repository.".into());
+    }
     let lock = || fleet.lock().map_err(|e| e.to_string());
     let workers = lock()?.workers.clone();
     let mut events = Vec::new();
@@ -158,7 +220,7 @@ pub async fn cycle<T: HttpTransport>(
                 let sampled_at = crate::timeutil::now_unix();
                 let observed = match tokio::time::timeout(
                     std::time::Duration::from_secs(8),
-                    api.queue_sample(&labels),
+                    api.sample_jobs(&labels, config.router.free_pool.is_some()),
                 )
                 .await
                 {
@@ -290,10 +352,15 @@ pub async fn cycle<T: HttpTransport>(
                     }
                 }
                 let requests = if pooled {
-                    let available = outcome
-                        .directive
-                        .max_concurrent()
-                        .saturating_sub(lock()?.workers.len() as u32);
+                    let engine = lock()?;
+                    let available = if engine.docker_unavailable {
+                        0
+                    } else {
+                        outcome
+                            .directive
+                            .max_concurrent()
+                            .saturating_sub(engine.workers.len() as u32)
+                    };
                     vec![WorkerOs::Linux; available as usize]
                 } else {
                     outcome.requested
@@ -330,10 +397,16 @@ pub async fn cycle<T: HttpTransport>(
     if pooled {
         let payload = engine.build_payload(
             now,
-            outcome.directive.accept_jobs() && !engine.manual_pause && !engine.draining,
+            outcome.directive.accept_jobs()
+                && !engine.manual_pause
+                && !engine.draining
+                && (!config.router.github_auto || engine.last_error.is_none()),
         );
         engine.last_payload = payload.clone();
-        if !config.router.enabled {
+        if !config.router.enabled
+            && !config.router.github_auto
+            && !config.router.free_pool.is_some_and(|p| p.hosted())
+        {
             return Ok(None);
         }
         return Ok(engine
@@ -491,7 +564,13 @@ mod tests {
                     {"id":6,"status":"queued","labels":["blacksmith-2vcpu-ubuntu-2404"]},
                     {"id":7,"status":"in_progress","labels":["blacksmith-2vcpu-ubuntu-2404"]},
                     {"id":8,"status":"completed","labels":["ubuntu-latest"]},
-                    {"id":9,"status":"in_progress","labels":["self-hosted","ubuntu-latest"]}
+                    {"id":9,"status":"in_progress","labels":["self-hosted","ubuntu-latest"]},
+                    {"id":10,"status":"queued","labels":["self-hosted"]},
+                    {"id":11,"status":"queued","labels":["SELF-HOSTED"]},
+                    {"id":12,"status":"queued","labels":["self-hosted","gpu"]},
+                    {"id":13,"status":"in_progress","labels":["self-hosted"]},
+                    {"id":14,"status":"queued","labels":[]},
+                    {"id":10,"status":"queued","labels":["self-hosted"]}
                 ]})
             } else if req.url.ends_with("/generate-jitconfig") {
                 let request: serde_json::Value = serde_json::from_str(&req.body.unwrap()).unwrap();
@@ -534,6 +613,7 @@ mod tests {
         .unwrap();
         let sample = api.queue_sample(&labels).await.unwrap();
         assert_eq!(sample.local, 1);
+        assert_eq!(api.sample_jobs(&labels, true).await.unwrap().local, 3);
         let jobs = sample.hosted.unwrap();
         assert_eq!((jobs.github.queued, jobs.github.running), (1, 1));
         assert_eq!((jobs.blacksmith.queued, jobs.blacksmith.running), (1, 1));
@@ -556,6 +636,263 @@ mod tests {
         assert_eq!(fleet.capacity(21).github, Some(0));
         fleet.config.router.github_max_concurrent = None;
         assert_eq!(fleet.capacity(21).github, None);
+    }
+
+    #[tokio::test]
+    async fn auto_updates_on_pause_resume_and_loss_of_access_without_spawning_idle_workers() {
+        struct Quiet;
+        #[async_trait::async_trait]
+        impl HttpTransport for Quiet {
+            async fn send(&self, request: HttpRequest) -> Result<HttpResponse, GithubError> {
+                assert_eq!(request.method, "GET");
+                assert!(request.url.contains("/actions/runs?"));
+                Ok(HttpResponse {
+                    status: 200,
+                    body: r#"{"workflow_runs":[]}"#.into(),
+                })
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.github.scope = Scope::Repo;
+        cfg.github.target = "acme/web".into();
+        cfg.github.repositories = vec![cfg.github.target.clone()];
+        cfg.router.github_auto = true;
+        cfg.onboarding_completed = true;
+        let fleet = Mutex::new(
+            Fleet::new(
+                cfg.clone(),
+                CommandSpawner::default(),
+                OnDemandJit,
+                temp.path().to_owned(),
+            )
+            .unwrap(),
+        );
+        let lock = fleet.lock().unwrap().acquire().unwrap();
+        assert!(fleet.lock().unwrap().supervisor_running());
+        for (i, (pause, allow, free)) in [
+            (false, true, 2),
+            (true, true, 0),
+            (false, true, 2),
+            (false, false, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            {
+                let mut e = fleet.lock().unwrap();
+                if pause {
+                    e.pause();
+                } else {
+                    e.resume();
+                }
+            }
+            let api = if allow {
+                Ok(GithubClient::new(
+                    Quiet,
+                    GithubEndpoint::new(Scope::Repo, &cfg.github.target),
+                    2000.,
+                ))
+            } else {
+                Err("Access denied".into())
+            };
+            let (payload, reason) = cycle(&fleet, &cfg, api, Sample::healthy(i as u64 + 1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(payload.free_slots, free);
+            assert_eq!(
+                reason,
+                if i == 0 {
+                    PublishReason::Initial
+                } else {
+                    PublishReason::Change
+                }
+            );
+            let mut e = fleet.lock().unwrap();
+            assert!(e.workers.is_empty());
+            e.note_publish_success(payload.clone(), payload.updated_at);
+            e.publish_snapshot().unwrap();
+            assert_eq!(e.daemon_snapshot().unwrap().manual_pause, pause);
+        }
+        let mut e = fleet.lock().unwrap();
+        assert!(e.snapshot().last_error.is_some());
+        e.begin_shutdown();
+        let offline = e.offline_payload(55);
+        assert!(offline.offline && offline.free_slots == 0);
+        // Model the interval between fork and exec in another thread.
+        let _inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+        assert!(!e.supervisor_running() && e.daemon_snapshot().is_none());
+    }
+
+    #[tokio::test]
+    async fn pool_serves_two_plain_jobs_then_routes_only_future_jobs_and_resets_on_pause() {
+        use crate::config::FreePool;
+        use crate::free_pool::{Check, Checks, BLACKSMITH, GITHUB, LOCAL};
+        use crate::timeutil::now_unix;
+
+        struct SelfHostedApi;
+        #[async_trait::async_trait]
+        impl HttpTransport for SelfHostedApi {
+            async fn send(&self, req: HttpRequest) -> Result<HttpResponse, GithubError> {
+                if req.url.contains("/runs/33/jobs") {
+                    let jobs = (1..=3)
+                        .map(|id| {
+                            serde_json::json!({
+                                "id":id, "status":"queued", "labels":["self-hosted"]
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::json!({"jobs":jobs}).to_string(),
+                    });
+                }
+                if req.url.ends_with("/generate-jitconfig") {
+                    let body: serde_json::Value =
+                        serde_json::from_str(req.body.as_deref().unwrap()).unwrap();
+                    assert!(body["labels"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|label| label == LOCAL));
+                }
+                QueueApi.send(req).await
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut cfg = Config::default();
+        cfg.github.scope = Scope::Repo;
+        cfg.github.target = "test/one".into();
+        cfg.github.repositories = vec![cfg.github.target.clone()];
+        cfg.github.app_organization = Some(true);
+        cfg.router.free_pool = Some(FreePool::for_owner(true));
+        cfg.onboarding_completed = true;
+        cfg.cache.root_dir = root.join("cache").display().to_string();
+        let docker = root.join("docker");
+        fs::write(&docker, "#!/bin/sh\necho container-id\n").unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+        let fleet = Mutex::new(
+            Fleet::new(
+                cfg.clone(),
+                CommandSpawner {
+                    docker_bin: docker.display().to_string(),
+                },
+                OnDemandJit,
+                root.join("work"),
+            )
+            .unwrap(),
+        );
+        let _owner = fleet.lock().unwrap().acquire().unwrap();
+        let now = now_unix();
+        let checks = Checks {
+            at: now,
+            github: Check::Ready,
+            blacksmith: Check::Ready,
+        };
+        fleet.lock().unwrap().set_pool_checks(checks);
+        let api = GithubClient::new(
+            SelfHostedApi,
+            GithubEndpoint::new(Scope::Repo, "test/one"),
+            2000.,
+        );
+        let (payload, _) = cycle(&fleet, &cfg, Ok(api), Sample::healthy(now))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut engine = fleet.lock().unwrap();
+        assert!(engine.last_error.is_none(), "{:?}", engine.last_error);
+        assert_eq!(engine.workers.len(), 2);
+        assert_eq!(engine.snapshot().local_queued, Some(3));
+        assert_eq!(payload.free_slots, 0);
+        assert_eq!(payload.overflow_label, GITHUB);
+        assert!(engine.pool_label_is_current(GITHUB, now_unix()));
+        assert!(!engine.pool_label_is_current(GITHUB, now_unix() + 61));
+        engine.set_pool_checks(Checks {
+            github: Check::Exhausted,
+            ..checks
+        });
+        assert_eq!(engine.sync_payload(now_unix()).0.overflow_label, BLACKSMITH);
+        engine.pause();
+        assert!(!engine.pool_label_is_current(BLACKSMITH, now_unix()));
+        assert_eq!(engine.sync_payload(now_unix()).0.overflow_label, LOCAL);
+        engine.resume();
+        assert_eq!(engine.offline_payload(now_unix()).overflow_label, LOCAL);
+        engine.begin_shutdown();
+        assert_eq!(engine.sync_payload(now_unix()).0.overflow_label, LOCAL);
+    }
+
+    #[tokio::test]
+    async fn pooled_outage_skips_jit_registration_and_retries_the_pinned_context() {
+        struct ReadOnly;
+        #[async_trait::async_trait]
+        impl HttpTransport for ReadOnly {
+            async fn send(&self, req: HttpRequest) -> Result<HttpResponse, GithubError> {
+                assert_eq!(
+                    req.method, "GET",
+                    "no runner changes while Docker is offline"
+                );
+                QueueApi.send(req).await
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut cfg = Config::default();
+        cfg.runners.linux_runtime = crate::config::LinuxRuntime::OrbStack;
+        cfg.github.scope = Scope::Repo;
+        cfg.github.target = "test/one".into();
+        cfg.github.repositories = vec![cfg.github.target.clone()];
+        cfg.router.github_auto = true;
+        cfg.onboarding_completed = true;
+        cfg.cache.root_dir = root.join("cache").display().to_string();
+        let docker = root.join("docker");
+        fs::write(
+            &docker,
+            "#!/bin/sh\ntest \"$1 $2\" = '--context orbstack' || exit 1\necho container-id\n",
+        )
+        .unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+        let fleet = Mutex::new(
+            Fleet::new(
+                cfg.clone(),
+                CommandSpawner {
+                    docker_bin: docker.display().to_string(),
+                },
+                OnDemandJit,
+                root.join("work"),
+            )
+            .unwrap(),
+        );
+        let _owner = fleet.lock().unwrap().acquire().unwrap();
+        fleet.lock().unwrap().set_docker_available(false);
+        let endpoint = || GithubEndpoint::new(Scope::Repo, "test/one");
+        let offline = GithubClient::new(ReadOnly, endpoint(), 2000.);
+        let (payload, _) = cycle(&fleet, &cfg, Ok(offline), Sample::healthy(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.free_slots, 0);
+        {
+            let mut e = fleet.lock().unwrap();
+            assert!(e.workers.is_empty() && !e.manually_paused());
+            assert!(e.snapshot().local_queued.is_some_and(|n| n > 0));
+            e.note_publish_success(payload, 1);
+            e.publish_snapshot().unwrap();
+            assert!(e.daemon_snapshot().unwrap().docker_unavailable);
+            e.set_docker_available(true);
+        }
+        let online = GithubClient::new(QueueApi, endpoint(), 2000.);
+        let (payload, _) = cycle(&fleet, &cfg, Ok(online), Sample::healthy(11))
+            .await
+            .unwrap()
+            .unwrap();
+        let e = fleet.lock().unwrap();
+        assert_eq!(e.workers.len(), 1, "{:?}", e.last_error);
+        assert_eq!(payload.free_slots, 1);
+        assert!(!e.snapshot().docker_unavailable);
+        assert_eq!(e.workers[0].runtime, cfg.runners.linux_runtime);
     }
 
     #[tokio::test]

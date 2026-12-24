@@ -1,0 +1,17 @@
+name: GitHub Auto
+on:
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  route:
+    if: github.event.repository.private
+    uses: ./.github/workflows/choose-runner.yml
+    with:
+      job_count: 1
+  build:
+    needs: route
+    runs-on: ${{ needs.route.outputs.runner }}
+    timeout-minutes: 5
+    steps:
+      - run: echo "Running on $RUNNER_NAME ($RUNNER_OS / $RUNNER_ARCH)"

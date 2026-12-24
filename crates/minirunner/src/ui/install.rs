@@ -300,6 +300,8 @@ mod tests {
             plan(&ui),
             vec![Package::Colima, Package::Docker, Package::Buildx]
         );
+        ui.runtime = LinuxRuntime::OrbStack;
+        assert_eq!(plan(&ui), vec![Package::OrbStack]);
         ui.runtime = LinuxRuntime::Docker;
         assert_eq!(plan(&ui), vec![Package::Desktop]);
         ui.install.selected.clear();

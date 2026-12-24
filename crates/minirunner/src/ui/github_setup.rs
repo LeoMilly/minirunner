@@ -1,5 +1,6 @@
 use super::*;
 use minirunner_core::app_setup::{numeric, Candidate, Key, Plan, Verified};
+mod quick;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -9,25 +10,37 @@ enum Source {
 }
 
 pub(super) struct Setup {
+    pub(super) quick: quick::Quick,
     organization: bool,
     source: Source,
     app: TextEdit,
     installation: TextEdit,
+    pub automatic: bool,
+    pub pool: bool,
     publish: bool,
     billing: bool,
     blacksmith: bool,
     pub review: Option<Review>,
 }
 impl Setup {
+    pub(super) fn show_advanced(&mut self) {
+        self.quick.enabled = false;
+        self.quick.public = None;
+    }
+
     pub fn from_config(c: &Config) -> Self {
         let g = &c.github;
         let saved =
             !g.app_id.is_empty() && g.auth_mode == minirunner_core::config::AuthMode::GithubApp;
+        let quick = quick::Quick::new(c);
         Self {
-            organization: true,
+            pool: c.router.free_pool.is_some(),
+            quick,
+            organization: g.app_organization.unwrap_or(true),
             source: if saved { Source::Saved } else { Source::New },
             app: TextEdit::new(g.app_id.clone()),
             installation: TextEdit::new(g.installation_id.clone()),
+            automatic: c.router.github_auto,
             publish: c.router.publish_state,
             billing: saved && c.router.enabled && g.app_billing,
             blacksmith: c.router.blacksmith_enabled,
@@ -57,6 +70,9 @@ impl Review {
         }
         let f = &s.github;
         let plan = Plan {
+            free_pool: (f.pool && !s.hybrid)
+                .then(|| minirunner_core::config::FreePool::for_owner(f.organization)),
+            github_auto: f.automatic && !s.hybrid,
             organization: f.organization,
             repositories: s
                 .target
@@ -118,11 +134,49 @@ fn flag(s: &Ui, label: &str, on: bool) -> String {
     )
 }
 
+pub(super) fn can_connect(s: &Ui) -> bool {
+    quick::can_connect(s)
+}
+
+pub(super) fn connect_button(s: &Ui, t: tok::Theme) -> El {
+    quick::connect_button(s, t)
+}
+
 pub fn view(s: &Ui, t: tok::Theme) -> El {
     let f = &s.github;
     if let Some(r) = &f.review {
         return review(s, r, t);
     }
+    if f.quick.enabled {
+        return quick::view(s, t);
+    }
+    let mut tools = row().gap(8.).center_y();
+    if prerequisites::uses_linux(s)
+        && s.snapshot
+            .as_ref()
+            .is_some_and(|v| v.config.runners.os_mode == minirunner_core::config::OsMode::Linux)
+    {
+        tools = tools.child(subtle(
+            "quick-mode",
+            visual::BACK,
+            s.tr("Quick setup", "새 간편 연결"),
+            t,
+            |u, _| {
+                u.app_mode = true;
+                u.pat = TextEdit::new("").secure();
+                u.github.quick.enabled = true;
+                u.github.quick.saved = false;
+                u.hybrid = false;
+                u.message.clear();
+            },
+        ));
+    }
+    tools = tools.child(row().grow(1.)).child(button(
+        "hybrid",
+        &flag(s, "Hybrid", s.hybrid),
+        t,
+        |u, _| u.hybrid = !u.hybrid,
+    ));
     let mut modes = row().gap(8.);
     for (key, label, source) in [
         ("new-app", s.tr("New App", "새 앱"), Source::New),
@@ -156,20 +210,23 @@ pub fn view(s: &Ui, t: tok::Theme) -> El {
             },
         ))
     }
-    modes = modes
-        .child(button(
-            "pat-mode",
-            if s.app_mode { "PAT" } else { "✓ PAT" },
-            t,
-            |u, _| {
-                u.app_mode = false;
-                u.message.clear()
-            },
-        ))
-        .child(button("hybrid", &flag(s, "Hybrid", s.hybrid), t, |u, _| {
-            u.hybrid = !u.hybrid
-        }));
-    let mut page = col().gap(9.).child(modes);
+    modes = modes.child(button(
+        "pat-mode",
+        if s.app_mode { "PAT" } else { "✓ PAT" },
+        t,
+        |u, _| {
+            u.app_mode = false;
+            u.message.clear();
+        },
+    ));
+    let mut page = col().gap(16.).child(tools).child(modes);
+    if !s.hybrid
+        && s.snapshot
+            .as_ref()
+            .is_some_and(|v| v.config.runners.os_mode == minirunner_core::config::OsMode::Linux)
+    {
+        page = page.child(quick::automatic_choice(s, t));
+    }
     if !s.app_mode {
         return page
             .child(note(
@@ -189,11 +246,34 @@ pub fn view(s: &Ui, t: tok::Theme) -> El {
             ))
             .child(field("pat", &s.pat, t, |u| &mut u.pat));
     }
-    page=page.child(row().gap(8.)
-        .child(button("org-owner",s.tr(if f.organization{"✓ Organization"}else{"Organization"},if f.organization{"✓ 조직"}else{"조직"}),t,|u,_|u.github.organization=true))
-        .child(button("user-owner",s.tr(if !f.organization{"✓ Personal"}else{"Personal"},if !f.organization{"✓ 개인"}else{"개인"}),t,|u,_|u.github.organization=false)))
-        .child(note(t,s.tr("Private repositories · use the App owner's login for every entry (acme/web, acme/api)","비공개 저장소 · 모두 앱 소유자 계정으로 입력 (acme/web, acme/api)")))
-        .child(field("target",&s.target,t,|u|&mut u.target));
+    page = page
+        .child(
+            segments(t, s.tr("Owner type", "소유자 유형"))
+                .child(segment(
+                    "user-owner",
+                    visual::USER,
+                    s.tr("Personal", "개인"),
+                    !f.organization,
+                    t,
+                    |u, _| u.github.organization = false,
+                ))
+                .child(segment(
+                    "org-owner",
+                    visual::ORG,
+                    s.tr("Organization", "조직"),
+                    f.organization,
+                    t,
+                    |u, _| u.github.organization = true,
+                )),
+        )
+        .child(caption(
+            t,
+            s.tr(
+                "Private repositories under the App owner, e.g. acme/web, acme/api",
+                "앱 소유자 계정의 비공개 저장소 이름을 입력하세요. 예) acme/web, acme/api",
+            ),
+        ))
+        .child(field("target", &s.target, t, |u| &mut u.target));
     if f.source == Source::Import {
         page = page
             .child(note(
@@ -259,7 +339,10 @@ pub fn summary(s: &Ui, r: &Review, t: tok::Theme) -> El {
     } else {
         s.tr("Personal", "개인")
     };
-    let ids = if let Some(v) = &r.verified {
+    let public = r.verified.as_ref().is_some_and(Verified::public_app);
+    let ids = if let Some(slug) = r.verified.as_ref().and_then(Verified::device_app) {
+        format!("GitHub App  ·  {slug}")
+    } else if let Some(v) = &r.verified {
         let (a, i) = v.ids();
         format!("App {a} / Installation {i}")
     } else if let Some((a, i)) = &r.ids {
@@ -275,65 +358,94 @@ pub fn summary(s: &Ui, r: &Review, t: tok::Theme) -> El {
             "저장소 관리 읽기/쓰기 · Actions 및 메타데이터 읽기",
         )
         .to_string();
-    if p.publish {
+    if public || p.publish || p.github_auto || p.free_pool.is_some_and(|pool| pool.hosted()) {
         grants.push_str(s.tr(" · Variables R/W", " · 변수 읽기/쓰기"))
     }
-    if p.billing {
+    if p.billing || p.free_pool.is_some_and(|pool| pool.github) {
         grants.push_str(s.tr(" · Organization Administration read", " · 조직 관리 읽기"))
     }
-    col()
-        .gap(7.)
-        .child(note(
+    let summary = col()
+        .gap(8.)
+        .child(
+            row()
+                .center_y()
+                .gap(9.)
+                .child(icon(
+                    if p.organization {
+                        visual::ORG
+                    } else {
+                        visual::USER
+                    },
+                    18.,
+                    t.indicator,
+                ))
+                .child(heading(t, p.owner()))
+                .child(caption(t, owner)),
+        )
+        .child(caption(t, &ids))
+        .child(visual::hint(t, visual::SHIELD, &grants));
+    if let Some(pool) = p.free_pool {
+        return summary.child(note(t, if pool.hosted() {
+            s.tr("Self-hosted pool · one publisher per repository. Only enable trusted jobs. Verify $0 limits in both services.",
+                "무료 러너 풀 · 저장소마다 Mac 한 대만 배정합니다. 신뢰하는 작업만 연결하고 두 서비스의 $0 차단을 확인하세요.")
+        } else {
+            s.tr("Self-hosted jobs can run on any matching runner. Personal accounts use local runners only.",
+                "개인 계정은 로컬 러너만 사용합니다. self-hosted 라벨이 같은 다른 러너도 작업을 받을 수 있습니다.")
+        }));
+    }
+    if p.github_auto {
+        return summary.child(note(
             t,
-            format!(
-                "{owner} / {}  ·  {ids}  ·  {} {}",
-                p.owner(),
-                p.repositories.len(),
-                s.tr(
-                    "private repositories · repository runners only",
-                    "비공개 저장소 · 저장소 러너만"
-                )
+            s.tr(
+                "GitHub Auto · publish available slots · GitHub-hosted jobs can incur charges",
+                "GitHub 자동 배정 · 여유 슬롯 게시 · GitHub 호스팅 비용이 발생할 수 있습니다",
             ),
-        ))
-        .child(note(t, grants))
-        .child(note(
-            t,
-            format!(
-                "{}   /   {}   /   {}   /   {}",
-                flag(s, "Hybrid", p.hybrid),
-                flag(s, s.tr("Publish state", "상태 게시"), p.publish),
-                flag(s, s.tr("Org billing", "조직 사용량"), p.billing),
-                flag(s, "Blacksmith", p.blacksmith)
-            ),
-        ))
+        ));
+    }
+    if !p.hybrid {
+        return summary;
+    }
+    summary.child(note(
+        t,
+        format!(
+            "{}   /   {}   /   {}   /   {}",
+            flag(s, "Hybrid", p.hybrid),
+            flag(s, s.tr("Publish state", "상태 게시"), p.publish),
+            flag(s, s.tr("Org billing", "조직 사용량"), p.billing),
+            flag(s, "Blacksmith", p.blacksmith)
+        ),
+    ))
 }
 pub fn final_scope(s: &Ui, r: &Review, t: tok::Theme) -> El {
-    let start = r.page * 3;
-    let names = r.plan.repositories[start..]
-        .iter()
-        .take(3)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut line = col().gap(5.).child(note(t, names));
-    if r.plan.repositories.len() > 3 {
-        line = line.child(button(
-            "scope-page",
-            &format!(
-                "{} {}/{}",
-                s.tr("Cycle repositories", "저장소 목록 보기"),
-                r.page + 1,
-                r.plan.repositories.len().div_ceil(3)
-            ),
-            t,
-            |u, _| {
-                if let Some(r) = u.github.review.as_mut() {
-                    r.page = (r.page + 1) % r.plan.repositories.len().div_ceil(3)
-                }
-            },
-        ))
-    }
-    line
+    let count = r.plan.repositories.len();
+    let title = if let Some(app) = r.verified.as_ref().and_then(Verified::device_app) {
+        if s.korean {
+            format!("비공개 저장소 {count}개  ·  {app} 로그인 정보를 키체인에 저장합니다")
+        } else {
+            format!("{count} private repositories · Save your {app} sign-in in Keychain")
+        }
+    } else if s.korean {
+        format!("비공개 저장소 {count}개  ·  저장소별 러너")
+    } else {
+        format!(
+            "{count} private {}  ·  repository runners only",
+            if count == 1 {
+                "repository"
+            } else {
+                "repositories"
+            }
+        )
+    };
+    col()
+        .gap(8.)
+        .child(visual::rule(t))
+        .child(caption(t, &title))
+        .child(
+            text(r.plan.repositories.join("   ·   "))
+                .font(TextStyle::new(14., 560.))
+                .color(t.text)
+                .wrap_anywhere(),
+        )
 }
 
 fn review(s: &Ui, r: &Review, t: tok::Theme) -> El {
@@ -349,7 +461,7 @@ fn review(s: &Ui, r: &Review, t: tok::Theme) -> El {
     }
     let mut actions = row().gap(8.).child(button(
         "edit-app",
-        s.tr("Edit / discard key", "편집 / 임시 키 지우기"),
+        s.tr("Edit connection", "연결 정보 편집"),
         t,
         |u, _| {
             u.github.review = None;
@@ -395,7 +507,7 @@ fn review(s: &Ui, r: &Review, t: tok::Theme) -> El {
             ),
         ));
     } else if r.candidate.is_some() || r.verified.is_some() {
-        page=page.child(note(t,s.tr("Verification signs locally, requests a temporary installation token and checks exact grants and repositories. No runner registration.","로컬 서명 후 임시 설치 토큰으로 권한과 저장소를 확인합니다. 러너를 등록하지 않습니다.")));
+        page=page.child(note(t,s.tr("Check the App’s current permissions and selected repositories before enabling runners.", "러너를 켜기 전에 앱 권한과 선택한 저장소를 다시 확인합니다.")));
         actions = actions.child(button(
             "verify-app",
             s.tr("Verify with GitHub", "GitHub에서 확인"),
@@ -406,7 +518,7 @@ fn review(s: &Ui, r: &Review, t: tok::Theme) -> El {
         let (description,label)=match r.source{
             Source::New=>(s.tr("GitHub will ask you to create and install a private App. Choose Only select repositories and exactly this list. No events, webhooks or user OAuth. A temporary local callback receives the key.","GitHub에서 비공개 앱 생성 및 설치를 승인하고 위 저장소만 선택하세요. 이벤트, 웹훅, 사용자 OAuth 없이 임시 로컬 콜백으로 키를 받습니다."),s.tr("Open GitHub to create and install","GitHub에서 생성 및 설치")),
             Source::Import=>(s.tr("Use a dedicated App with these exact grants and only these repositories. Choose its RSA PEM locally. The original file stays in place.","위 권한과 저장소만 지정한 전용 앱의 RSA PEM 파일을 선택하세요. 원본은 유지됩니다."),s.tr("Choose local PEM…","로컬 PEM 선택…")),
-            Source::Saved=>(s.tr("Read the saved App key from Keychain for verification.","확인을 위해 키체인에서 기존 앱 키를 읽습니다."),s.tr("Read saved key","저장된 키 읽기")),
+            Source::Saved=>(s.tr("Read the saved App credentials from Keychain for verification.","확인을 위해 키체인에서 앱 인증 정보를 읽습니다."),s.tr("Use saved credentials","저장한 인증 정보 사용")),
         };
         page = page.child(note(t, description));
         actions = actions.child(button("load-key", label, t, load_key));

@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "minirunner-standby",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-06-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": { "crons": ["* * * * *"] },
+  "vars": {
+    "MR_OWNER": "",
+    "MR_REPOSITORIES": "",
+    "MR_APP_ID": "",
+    "MR_INSTALLATION_ID": ""
+  }
+}

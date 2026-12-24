@@ -6,6 +6,22 @@ out="target/$target/release"
 dmg=${MINIRUNNER_DMG_PATH:-"$out/MiniRunner-arm64.dmg"}
 identity=${APPLE_SIGNING_IDENTITY:--}
 profile=""
+# A custom build may offer a public identifier after explicit opt-in. Reject credentials,
+# paths and malformed profiles before Cargo sees the value.
+if [[ -n "${MINIRUNNER_PUBLIC_APP:-}" ]]; then
+  public_profile='^[a-zA-Z0-9]([a-zA-Z0-9-]{0,98}[a-zA-Z0-9])?@Iv[a-zA-Z0-9.]{8,62}$'
+  if [[ -n "${MINIRUNNER_POOL_APP:-}" || ( "$MINIRUNNER_PUBLIC_APP" != prompt && ! "$MINIRUNNER_PUBLIC_APP" =~ $public_profile ) ]]; then
+    echo "For a shared shortcut set only MINIRUNNER_PUBLIC_APP to app-name@public-client-id." >&2
+    exit 2
+  fi
+fi
+if [[ -n "${MINIRUNNER_POOL_APP:-}" ]]; then
+  team_profile='^[a-zA-Z0-9]([a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?/[a-zA-Z0-9]([a-zA-Z0-9-]{0,98}[a-zA-Z0-9])?(@Iv[a-zA-Z0-9.]{8,62})?$'
+  if [[ ! "$MINIRUNNER_POOL_APP" =~ $team_profile ]]; then
+    echo "Set MINIRUNNER_POOL_APP to org/app-name or org/app-name@public-client-id." >&2
+    exit 2
+  fi
+fi
 if [[ $# -ne 0 ]]; then
   if [[ $# -ne 2 || "$1" != --notarize || -z "${2:-}" || "$2" == -* ]]; then
     echo "Usage: $0 [--notarize KEYCHAIN_PROFILE]" >&2
@@ -38,6 +54,8 @@ else
 fi
 codesign --verify --deep --strict "$app"
 ln -s /Applications "$stage/image/Applications"
+# Include the same mode selection guide in every edition.
+cp output/pdf/MiniRunner-Modes.ko.pdf "$stage/image/"
 if diskutil image create from --help 2>&1 | grep -q 'diskutil image create from'; then
   diskutil image create from --volumeName MiniRunner --format UDZO "$stage/image" "$image"
 else

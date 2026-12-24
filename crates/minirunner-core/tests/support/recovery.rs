@@ -2,13 +2,13 @@
 //! Only the registration record is synthetic. No GitHub credentials are used.
 use super::*;
 use crate::config::{Config, Scope};
-use crate::engine::lifecycle::{cycle, Fleet};
+use crate::engine::lifecycle::{cycle, Fleet, SupervisorLock};
 use crate::github::ReqwestTransport;
 use crate::monitor::Sample;
 use crate::timeutil::now_unix;
 use std::{fs, sync::Mutex, time::Duration};
 
-fn open(root: &Path) -> (Config, Mutex<Fleet>, fs::File) {
+fn open(root: &Path) -> (Config, Mutex<Fleet>, SupervisorLock) {
     let mut config = Config::default();
     config.github.scope = Scope::Repo;
     config.github.target = "test/private".into();
@@ -38,7 +38,7 @@ async fn offline_cycle(config: &Config, fleet: &Mutex<Fleet>) {
 }
 
 #[tokio::test]
-#[ignore = "requires Colima or Docker Desktop and the official runner image"]
+#[ignore = "requires Colima, OrbStack or Docker Desktop and the official runner image"]
 async fn docker_recovers_after_supervisor_exit() {
     const CHILD: &str = "MINIRUNNER_RECOVERY_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {

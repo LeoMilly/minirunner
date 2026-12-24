@@ -150,6 +150,8 @@ pub struct CredentialStatus {
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_pool: Option<crate::free_pool::Decision>,
     #[serde(default)]
     pub queue_sampled_at: Option<u64>,
     #[serde(default)]
@@ -174,6 +176,8 @@ pub struct Snapshot {
     pub concurrency_cap: u32,
     pub free_slots: u32,
     pub paused: bool,
+    #[serde(default)]
+    pub docker_unavailable: bool,
     pub manual_pause: bool,
     pub draining: bool,
     pub pause_reason: Option<String>,
@@ -201,6 +205,7 @@ pub struct Engine<S, J> {
     jit: J,
     scaler: HysteresisController,
     planner: PublishPlanner,
+    pool_checks: crate::free_pool::Checks,
     workers: Vec<Worker>,
     samples: VecDeque<Sample>,
     cache_entries: Vec<CacheRecord>,
@@ -210,12 +215,14 @@ pub struct Engine<S, J> {
     distribution_day: String,
     seen_remote: HashSet<String>,
     manual_pause: bool,
+    docker_unavailable: bool,
     draining: bool,
     billing: BillingUsage,
     pool: pool::Pool,
     billing_at: u64,
     last_error: Option<String>,
     id_counter: u64,
+    fixed_retry_at: u64,
     work_root: PathBuf,
     runner_script: PathBuf,
     runner_image: String,
@@ -249,7 +256,11 @@ where
             github_jobs: 0,
             free_slots: 0,
             mac_label: config.local_label(),
-            overflow_label: select_overflow(&config.providers, &BillingUsage::default()).label,
+            overflow_label: if config.is_fixed() {
+                config.local_label()
+            } else {
+                select_overflow(&config.providers, &BillingUsage::default()).label
+            },
             updated_at: 0,
         };
         let directive = ScaleDirective::Allow {
@@ -258,6 +269,7 @@ where
         Ok(Self {
             scaler,
             planner,
+            pool_checks: Default::default(),
             last_directive: directive,
             last_payload: payload,
             config,
@@ -272,12 +284,14 @@ where
             distribution_day: String::new(),
             seen_remote: HashSet::new(),
             manual_pause: false,
+            docker_unavailable: false,
             draining: false,
             pool: Default::default(),
             billing: BillingUsage::default(),
             billing_at: 0,
             last_error: None,
             id_counter: 0,
+            fixed_retry_at: 0,
             work_root,
             runner_script: default_runner_script(),
             runner_image: DEFAULT_RUNNER_IMAGE.into(),
@@ -290,6 +304,10 @@ where
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn manually_paused(&self) -> bool {
+        self.manual_pause
     }
 
     pub fn workers(&self) -> &[Worker] {
@@ -352,6 +370,30 @@ where
         Some((12_000 - ROUTE_RESERVE).saturating_sub((gross * 1000.).ceil() as u32) / (31 * 6))
     }
 
+    pub fn set_pool_checks(&mut self, checks: crate::free_pool::Checks) {
+        self.pool_checks = checks;
+    }
+
+    /// Recheck the same queue and billing samples after slow requests or sleep.
+    pub fn pool_label_is_current(&self, label: &str, now: u64) -> bool {
+        self.pool_decision(now, self.last_payload.free_slots)
+            .is_some_and(|decision| decision.label == label)
+    }
+
+    fn pool_decision(&self, now: u64, free: u32) -> Option<crate::free_pool::Decision> {
+        self.config.router.free_pool.map(|policy| {
+            self.pool_checks.decide(
+                policy,
+                now,
+                free,
+                self.pool
+                    .activity(&self.config.github, now)
+                    .map(|a| a.hosted),
+                self.manual_pause || self.draining || self.last_error.is_some(),
+            )
+        })
+    }
+
     pub fn set_credential_flags(&mut self, pat_configured: bool, app_key_configured: bool) {
         self.pat_configured = pat_configured;
         self.app_key_configured = app_key_configured;
@@ -392,19 +434,74 @@ where
         self.draining = true;
     }
 
+    /// A failed Docker probe is temporary. Keep worker identities and the
+    /// user's pause state intact until the selected engine answers again.
+    pub fn set_docker_available(&mut self, available: bool) {
+        let down = self.config.runners.os_mode.uses_linux() && !available;
+        if down != self.docker_unavailable {
+            self.docker_unavailable = down;
+            if down {
+                self.last_payload.free_slots = 0;
+            }
+            self.request_sync();
+        }
+    }
+
+    fn can_manage(&self, worker: &Worker) -> bool {
+        !self.docker_unavailable || worker.os != WorkerOs::Linux
+    }
+
     pub fn request_sync(&mut self) {
         self.force_sync = true;
     }
 
     pub fn apply_config(&mut self, config: Config) -> Result<(), ConfigError> {
         config.validate()?;
+        // A storage preference must not reset billing or routing decisions.
+        if self.config.cache != config.cache
+            && self.config.cache_root() == config.cache_root()
+            && self.config
+                == (Config {
+                    cache: self.config.cache.clone(),
+                    ..config.clone()
+                })
+        {
+            self.scaler.apply_config(&config);
+            self.config.cache = config.cache;
+            return Ok(());
+        }
+        let changing_fixed = self.config.github.fixed != config.github.fixed;
+        if self.config.runners.linux_runtime != config.runners.linux_runtime
+            || !config.runners.os_mode.uses_linux()
+        {
+            self.docker_unavailable = false;
+        }
         self.scaler.apply_config(&config);
         self.planner = PublishPlanner::for_router(&config.router);
-        if self.config.github != config.github {
+        if self.config.github != config.github
+            || self.config.router.github_auto != config.router.github_auto
+            || self.config.router.pool_standby != config.router.pool_standby
+            || self.config.router.free_pool != config.router.free_pool
+            || self.config.local_label() != config.local_label()
+        {
+            self.sync_history.clear();
+        }
+        if self.config.github != config.github
+            || self.config.local_label() != config.local_label()
+            || self.config.router.free_pool != config.router.free_pool
+        {
             self.pool = Default::default();
+            self.fixed_retry_at = 0;
+            self.last_error = None;
         }
         self.billing = BillingUsage::default();
+        self.pool_checks = Default::default();
         self.config = config;
+        if changing_fixed {
+            self.last_payload = self.build_payload(self.now_hint, false);
+            self.pat_configured = false;
+            self.app_key_configured = false;
+        }
         Ok(())
     }
 
@@ -435,6 +532,10 @@ where
     }
 
     pub fn tick(&mut self, input: TickInput) -> TickOutcome {
+        self.tick_with_access(input, true)
+    }
+
+    fn tick_with_access(&mut self, input: TickInput, has_access: bool) -> TickOutcome {
         self.now_hint = input.now;
         let day = format_ymd(unix_to_ymd(input.now));
         if self.distribution_day != day {
@@ -460,6 +561,10 @@ where
             } else if self.manual_pause {
                 directive = ScaleDirective::Pause {
                     reason: PauseReason::Manual,
+                };
+            } else if !has_access {
+                directive = ScaleDirective::Pause {
+                    reason: PauseReason::Access,
                 };
             }
         }
@@ -491,7 +596,7 @@ where
         let restarts: Vec<_> = self
             .workers
             .iter()
-            .filter(|w| w.restart_when_done && w.state == WorkerState::Idle)
+            .filter(|w| w.restart_when_done && w.state == WorkerState::Idle && self.can_manage(w))
             .map(|w| w.id.clone())
             .collect();
         for id in restarts {
@@ -505,7 +610,9 @@ where
                 .workers
                 .iter()
                 .filter(|w| {
-                    w.state == WorkerState::Idle && input.now.saturating_sub(w.started_unix) >= 120
+                    self.can_manage(w)
+                        && w.state == WorkerState::Idle
+                        && input.now.saturating_sub(w.started_unix) >= 120
                 })
                 .map(|w| w.id.clone())
                 .collect();
@@ -517,6 +624,13 @@ where
         }
         let plan = plan_fleet(&self.workers, &goal);
         for id in plan.stop_ids {
+            if self
+                .workers
+                .iter()
+                .any(|w| w.id == id && !self.can_manage(w))
+            {
+                continue;
+            }
             match self.stop_idle(&id) {
                 Ok(()) => stopped.push(id),
                 Err(err) => errors.push(err.to_string()),
@@ -529,6 +643,9 @@ where
         }
         let mut requested = Vec::new();
         for os in plan.spawn_os {
+            if self.docker_unavailable && os == WorkerOs::Linux {
+                continue;
+            }
             if self.jit.deferred() {
                 requested.push(os);
                 continue;
@@ -621,6 +738,19 @@ where
     }
 
     pub fn lru_cleanup(&mut self, disk_free_gb: f64, now: u64) -> Result<EvictPlan, CacheError> {
+        if !self.config.cache.auto_cleanup {
+            return Ok(EvictPlan {
+                delete: Vec::new(),
+                kept_locked: self
+                    .cache_entries
+                    .iter()
+                    .filter(|r| r.locked)
+                    .map(|r| r.path.clone())
+                    .collect(),
+                bytes_freed: 0,
+                bytes_after: self.cache_entries.iter().map(|r| r.size_bytes).sum(),
+            });
+        }
         let root = self.config.cache_root();
         let config = EvictConfig {
             max_total_bytes: gb_to_bytes(self.config.cache.max_total_gb as f64),
@@ -645,7 +775,9 @@ where
         let doomed: HashSet<_> = paths.into_iter().collect();
         self.cache_entries
             .retain(|entry| !doomed.contains(&entry.path));
-        self.last_cache_cleanup_unix = Some(now);
+        if !doomed.is_empty() {
+            self.last_cache_cleanup_unix = Some(now);
+        }
         Ok(plan)
     }
 
@@ -700,12 +832,19 @@ where
             github_jobs: 0,
             free_slots: 0,
             mac_label: self.config.local_label(),
-            overflow_label: select_overflow(&self.config.providers, &self.billing).label,
+            overflow_label: if self.config.is_fixed() || self.config.router.free_pool.is_some() {
+                crate::free_pool::LOCAL.into()
+            } else {
+                select_overflow(&self.config.providers, &self.billing).label
+            },
             updated_at: now,
         }
     }
 
     pub fn note_publish_success(&mut self, payload: RouterPayload, now: u64) {
+        if self.config.router.github_auto || self.config.router.free_pool.is_some() {
+            self.last_payload = payload.clone();
+        }
         self.planner.mark_published(payload, now);
         self.force_sync = false;
         if !self.jit.deferred() {
@@ -760,9 +899,11 @@ where
         let auth_mode = match self.config.github.auth_mode {
             crate::config::AuthMode::GithubApp => "github_app",
             crate::config::AuthMode::Pat => "pat",
+            crate::config::AuthMode::Fixed => "fixed",
         };
         let activity = self.pool.activity(&self.config.github, self.now_hint);
         Snapshot {
+            free_pool: self.pool_decision(self.now_hint, self.last_payload.free_slots),
             queue_sampled_at: activity.as_ref().map(|a| a.at),
             local_queued: activity.as_ref().map(|a| a.local),
             hosted_jobs: activity.map(|a| a.hosted),
@@ -803,13 +944,14 @@ where
             workers: self
                 .workers
                 .iter()
-                .map(|worker| worker_view(worker, self.now_hint))
+                .map(|worker| worker_view(worker, self.now_hint, &self.config.github))
                 .collect(),
             max_concurrent: self.config.runners.max_concurrent,
             concurrency_cap: self.last_directive.max_concurrent(),
             free_slots: self.last_payload.free_slots,
             paused: !self.last_directive.accept_jobs() || self.manual_pause || self.draining,
             manual_pause: self.manual_pause,
+            docker_unavailable: self.docker_unavailable,
             draining: self.draining,
             pause_reason: self
                 .last_directive
@@ -848,7 +990,10 @@ where
             sync_history: self.sync_history.clone(),
             route_yaml: self.config.route_yaml(),
             config: self.config.clone(),
-            last_error: self.last_error.clone(),
+            last_error: self
+                .last_error
+                .clone()
+                .or_else(|| self.pool.fixed_warning()),
             credentials: CredentialStatus {
                 auth_mode: auth_mode.into(),
                 pat_configured: self.pat_configured,
@@ -885,7 +1030,7 @@ where
     }
 
     fn build_payload(&self, now: u64, accept_jobs: bool) -> RouterPayload {
-        RouterPayload {
+        let mut payload = RouterPayload {
             capacity: self.capacity(now),
             github_enabled: self.config.router.enabled && self.config.router.github_enabled,
             offline: false,
@@ -906,7 +1051,9 @@ where
             } else {
                 0
             },
-            free_slots: if !self.config.router.mac_enabled {
+            free_slots: if (self.config.router.enabled && !self.config.router.mac_enabled)
+                || (self.docker_unavailable && !self.config.github.repositories.is_empty())
+            {
                 0
             } else if accept_jobs && !self.config.github.repositories.is_empty() {
                 self.last_directive
@@ -915,7 +1062,7 @@ where
             } else if accept_jobs {
                 self.workers
                     .iter()
-                    .filter(|worker| worker.state == WorkerState::Idle)
+                    .filter(|worker| worker.state == WorkerState::Idle && self.can_manage(worker))
                     .count() as u32
             } else {
                 0
@@ -923,7 +1070,13 @@ where
             mac_label: self.config.local_label(),
             overflow_label: select_overflow(&self.config.providers, &self.billing).label,
             updated_at: now,
+        };
+        if self.config.is_fixed() {
+            payload.overflow_label = payload.mac_label.clone();
+        } else if let Some(pool) = self.pool_decision(now, payload.free_slots) {
+            payload.overflow_label = pool.label;
         }
+        payload
     }
 
     fn apply_events(
@@ -954,9 +1107,28 @@ where
                     worker.state = WorkerState::Busy;
                     worker.job_name = Some(job_name.clone());
                     worker.job_started_unix = Some(now);
+                    if self
+                        .config
+                        .github
+                        .fixed
+                        .as_ref()
+                        .is_some_and(|f| f.per_repository())
+                    {
+                        if let Some(reg) = &worker.registration {
+                            self.pool.fixed_started(&reg.target, now);
+                        }
+                    }
                     self.distribution.local += 1;
                 }
                 JobEvent::Finish { worker_id } => {
+                    if self.config.is_fixed() {
+                        if let Some(worker) = self.workers.iter_mut().find(|w| &w.id == worker_id) {
+                            worker.job_name = None;
+                            worker.job_started_unix = None;
+                            worker.state = WorkerState::Idle;
+                        }
+                        continue;
+                    }
                     let Some(worker) = self
                         .workers
                         .iter()
@@ -980,7 +1152,7 @@ where
         let dead: Vec<Worker> = self
             .workers
             .iter()
-            .filter(|worker| !self.spawner.is_alive(worker))
+            .filter(|worker| self.can_manage(worker) && !self.spawner.is_alive(worker))
             .cloned()
             .collect();
         for worker in dead {
@@ -1059,6 +1231,43 @@ where
                 labels,
             }),
         };
+        let plan = if self.config.github.fixed.is_some() {
+            let LaunchPlan::Linux(linux) = plan else {
+                return Err(RunnerError::Spawn("Fixed runners require Linux.".into()));
+            };
+            let (target, identity) = crate::fixed::bindings(&self.config.github)
+                .into_iter()
+                .find_map(|b| {
+                    b.slots
+                        .iter()
+                        .find(|slot| {
+                            slot.name() == id
+                                && registration.as_ref().is_some_and(|r| {
+                                    r.runner_id == slot.runner_id
+                                        && r.target == b.name
+                                        && r.scope == b.scope()
+                                })
+                        })
+                        .map(|s| (b, s))
+                })
+                .ok_or_else(|| RunnerError::Spawn("Missing fixed runner identity.".into()))?;
+            let repositories = crate::fixed::repositories(&self.config.github)
+                .into_iter()
+                .filter(|(name, _)| target.group.is_some() || *name == target.name)
+                .map(|(name, id)| crate::fixed::RepositoryRef {
+                    name: name.to_owned(),
+                    id,
+                })
+                .collect();
+            LaunchPlan::Fixed {
+                linux,
+                identity: identity.clone(),
+                storage_id: target.storage_id(),
+                repositories,
+            }
+        } else {
+            plan
+        };
         let spawned = self.spawner.spawn(&plan)?;
         Ok(Worker {
             id,
@@ -1082,7 +1291,7 @@ where
     }
 }
 
-fn worker_view(worker: &Worker, now: u64) -> WorkerView {
+fn worker_view(worker: &Worker, now: u64, github: &crate::config::GithubConfig) -> WorkerView {
     let started = if matches!(worker.state, WorkerState::Busy | WorkerState::Draining) {
         worker.job_started_unix.unwrap_or(worker.started_unix)
     } else {
@@ -1095,12 +1304,26 @@ fn worker_view(worker: &Worker, now: u64) -> WorkerView {
         WorkerState::Draining => "draining",
         WorkerState::Exited => "exited",
     };
+    let mut repository = worker
+        .registration
+        .as_ref()
+        .map(|r| r.target.clone())
+        .unwrap_or_default();
+    if github.fixed.as_ref().and_then(|r| r.group()).is_some()
+        && matches!(worker.state, WorkerState::Busy | WorkerState::Draining)
+    {
+        // Keep the registration scoped to the organization. Only the view
+        // shows a job's actual repository, from the reviewed allowlist.
+        let name = crate::runner::claimed_repository(worker);
+        if let Some((approved, _)) = crate::fixed::repositories(github)
+            .into_iter()
+            .find(|(r, _)| r.eq_ignore_ascii_case(&name))
+        {
+            repository = approved.to_owned();
+        }
+    }
     WorkerView {
-        repository: worker
-            .registration
-            .as_ref()
-            .map(|r| r.target.clone())
-            .unwrap_or_default(),
+        repository,
         id: worker.id.clone(),
         os: worker.os.as_str().into(),
         status: status.into(),
@@ -1293,6 +1516,26 @@ mod tests {
     }
 
     #[test]
+    fn docker_outage_keeps_native_workers_available_and_skips_new_linux_workers() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.runners.os_mode = crate::config::OsMode::Both;
+        cfg.runners.min_idle = 2;
+        cfg.runners.max_idle = 2;
+        let mut e = engine_in(temp.path(), cfg);
+        e.set_docker_available(false);
+        let tick = e.tick(input(1, Sample::healthy(1), vec![]));
+        assert_eq!(tick.spawned.len(), 1);
+        assert_eq!(e.workers()[0].os, WorkerOs::Macos);
+        assert_eq!(tick.free_slots, 1);
+        e.set_docker_available(true);
+        let tick = e.tick(input(2, Sample::healthy(2), vec![]));
+        assert_eq!(tick.spawned.len(), 1);
+        assert_eq!(e.workers()[1].os, WorkerOs::Linux);
+        assert_eq!(tick.free_slots, 2);
+    }
+
+    #[test]
     fn resource_pause_stops_idle_gracefully_and_disk_floor_is_immediate() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = engine_in(dir.path(), Config::default());
@@ -1383,6 +1626,35 @@ mod tests {
         assert!(finished.wiped.iter().any(|path| path.ends_with("_work")));
         assert!(engine.workers().iter().all(|worker| worker.id != idle));
         assert_eq!(finished.free_slots, 1);
+    }
+
+    #[test]
+    fn auto_cleanup_can_be_paused_without_disabling_disk_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let stale = cache.join("repo-a/linux");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("data"), b"keep").unwrap();
+        let mut config = Config::default();
+        config.cache.root_dir = cache.display().to_string();
+        config.cache.auto_cleanup = false;
+        let mut engine = engine_in(dir.path(), config.clone());
+        engine.replace_cache_records(crate::cache::scan_cache_dir(&cache, &[]).unwrap());
+        let now = crate::timeutil::now_unix();
+        let plan = engine.lru_cleanup(1., now).unwrap();
+        assert!(plan.delete.is_empty() && stale.exists());
+        assert!(engine.snapshot().cache.last_cleanup_unix.is_none());
+        let mut sample = Sample::healthy(now);
+        sample.disk_free_gb = 1.;
+        assert!(!engine
+            .tick(input(now, sample, vec![]))
+            .directive
+            .accept_jobs());
+        config.cache.auto_cleanup = true;
+        engine.apply_config(config).unwrap();
+        assert_eq!(engine.lru_cleanup(1., now).unwrap().delete.len(), 1);
+        assert!(!stale.exists());
+        assert_eq!(engine.snapshot().cache.last_cleanup_unix, Some(now));
     }
 
     #[test]

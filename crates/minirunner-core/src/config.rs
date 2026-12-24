@@ -7,15 +7,18 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub const MAX_RUNNERS: u32 = 8;
+pub const DEFAULT_DISK_WATERMARK_GIB: u64 = 30;
+
 pub const EXAMPLE_TOML: &str = r#"
 [github]
 scope = "org" # "repo" | "org"
 target = "your-org-or-repo"
-auth_mode = "github_app" # "github_app" | "pat"
+auth_mode = "github_app" # "github_app" | "pat". Use the setup wizard for fixed runners.
 
 [runners]
 os_mode = "linux" # "linux" | "macos" | "both"
-linux_runtime = "colima" # "colima" | "docker"
+linux_runtime = "colima" # "colima" | "orbstack" | "docker"
 max_concurrent = 2
 container_memory_gb = 6
 min_idle = 1
@@ -31,13 +34,21 @@ pause_when_user_active = false
 
 [cache]
 root_dir = "~/Library/Application Support/MiniRunner/cache"
+auto_cleanup = true
 max_total_gb = 30
-disk_free_watermark_gb = 25
+disk_free_watermark_gb = 30
 disk_hard_floor_gb = 12
 max_age_days = 14
+# Optional, only under disk pressure. Use explicit project roots and CI cache names.
+# cleanup_projects = ["~/dev/example"]
+# cleanup_ci = ["example-ci"]
+# cleanup_runners = ["~/actions-runner"]
+# cleanup_xcode = true
 
 [router]
 enabled = false
+# Optional Linux repository pool overflow. Hosted checks and builds may be billed.
+github_auto = false
 # Optional admission limits across the monitored repositories. Omit for budget only.
 # github_max_concurrent = 1
 # blacksmith_max_concurrent = 1
@@ -69,11 +80,13 @@ const SECRET_KEYS: &[&str] = &[
     "client_secret",
     "github_token",
     "access_token",
+    "refresh_token",
+    "device_code",
     "app_private_key",
     "pem",
 ];
 
-pub(crate) const HOSTED_LABELS: &[&str] = &[
+const FALLBACK_LABELS: &[&str] = &[
     "ubuntu-latest",
     "ubuntu-22.04",
     "ubuntu-24.04",
@@ -86,6 +99,29 @@ pub(crate) const HOSTED_LABELS: &[&str] = &[
     "macos-14",
     "macos-13",
 ];
+
+// Count hosted builds even if the advanced router does not offer that
+// image as a fallback. The ubuntu-slim routing job has its own budget.
+pub(crate) fn hosted_build_label(label: &str) -> bool {
+    const OTHER_IMAGES: &[&str] = &[
+        "ubuntu-26.04",
+        "ubuntu-22.04-arm",
+        "ubuntu-24.04-arm",
+        "ubuntu-26.04-arm",
+        "windows-2025",
+        "windows-2025-vs2026",
+        "windows-11-arm",
+        "windows-11-vs2026-arm",
+        "macos-15-intel",
+        "macos-26-intel",
+        "macos-26",
+        "xcode-27",
+    ];
+    FALLBACK_LABELS
+        .iter()
+        .chain(OTHER_IMAGES)
+        .any(|s| label.eq_ignore_ascii_case(s))
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -111,6 +147,7 @@ pub enum Scope {
 pub enum AuthMode {
     GithubApp,
     Pat,
+    Fixed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,13 +180,26 @@ impl OsMode {
 #[serde(rename_all = "snake_case")]
 pub enum LinuxRuntime {
     Colima,
+    #[serde(rename = "orbstack")]
+    OrbStack,
     Docker,
 }
 
 impl LinuxRuntime {
+    pub const ALL: [Self; 3] = [Self::Colima, Self::OrbStack, Self::Docker];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Colima => "Colima",
+            Self::OrbStack => "OrbStack",
+            Self::Docker => "Docker Desktop",
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Colima => "colima",
+            Self::OrbStack => "orbstack",
             Self::Docker => "docker",
         }
     }
@@ -158,7 +208,7 @@ impl LinuxRuntime {
     /// Never change the user’s active Docker context.
     pub fn docker_context(self) -> Option<&'static str> {
         match self {
-            Self::Colima => Some("colima"),
+            Self::Colima | Self::OrbStack => Some(self.as_str()),
             Self::Docker => Some("desktop-linux"),
         }
     }
@@ -196,10 +246,25 @@ pub struct GithubConfig {
     pub scope: Scope,
     pub target: String,
     pub auth_mode: AuthMode,
+    /// IDs only. Each listener has a separate local Docker credential volume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<crate::fixed::Registrations>,
     /// Hard guardrail. MiniRunner will not boot when this is false.
     pub private_repos_only: bool,
+    /// Allow a local GitHub CLI login to confirm a hidden organization plan.
+    pub verify_free_plan_with_gh: bool,
     pub app_id: String,
     pub installation_id: String,
+    /// Public slug for an installed App using GitHub's device authorization.
+    /// Credentials are stored separately in this user's Keychain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_app: Option<String>,
+    /// The saved device grant includes a local subset of a shared installation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub device_public: bool,
+    /// Owner type from a verified installation, used only for setup shortcuts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_organization: Option<bool>,
     /// Non-secret random suffix. Empty keeps the original Keychain account.
     pub key_slot: String,
     pub app_billing: bool,
@@ -234,15 +299,54 @@ pub struct ScalingConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct CacheConfig {
     pub root_dir: String,
+    pub auto_cleanup: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_projects: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_ci: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_runners: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_xcode: bool,
     pub max_total_gb: u64,
     pub disk_free_watermark_gb: u64,
     pub disk_hard_floor_gb: u64,
     pub max_age_days: u64,
 }
 
+/// Opt-in, repository-scoped demand for jobs whose sole label is self-hosted.
+/// Existing installations continue to require their private MiniRunner label.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FreePool {
+    pub github: bool,
+    pub blacksmith: bool,
+}
+
+impl FreePool {
+    pub fn for_owner(organization: bool) -> Self {
+        Self {
+            github: organization,
+            blacksmith: organization,
+        }
+    }
+
+    pub fn hosted(self) -> bool {
+        self.github || self.blacksmith
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RouterConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_pool: Option<FreePool>,
+    /// Opt-in heartbeat for a separately deployed, organization-owned Worker.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pool_standby: bool,
+    /// Publish only local availability for the GitHub-native workflow.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub github_auto: bool,
     pub mac_enabled: bool,
     pub github_enabled: bool,
     pub blacksmith_enabled: bool,
@@ -289,9 +393,14 @@ impl Default for GithubConfig {
             scope: Scope::Org,
             target: "your-org-or-repo".into(),
             auth_mode: AuthMode::GithubApp,
+            fixed: None,
             private_repos_only: true,
+            verify_free_plan_with_gh: false,
             app_id: String::new(),
             installation_id: String::new(),
+            device_app: None,
+            device_public: false,
+            app_organization: None,
             key_slot: String::new(),
             app_billing: true,
             included_minutes: 2_000,
@@ -330,17 +439,34 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             root_dir: "~/Library/Application Support/MiniRunner/cache".into(),
+            auto_cleanup: true,
+            cleanup_projects: Vec::new(),
+            cleanup_ci: Vec::new(),
+            cleanup_runners: Vec::new(),
+            cleanup_xcode: false,
             max_total_gb: 30,
-            disk_free_watermark_gb: 25,
+            disk_free_watermark_gb: DEFAULT_DISK_WATERMARK_GIB,
             disk_hard_floor_gb: 12,
             max_age_days: 14,
         }
     }
 }
 
+impl CacheConfig {
+    pub fn has_local_sources(&self) -> bool {
+        self.cleanup_xcode
+            || !self.cleanup_projects.is_empty()
+            || !self.cleanup_ci.is_empty()
+            || !self.cleanup_runners.is_empty()
+    }
+}
+
 impl Default for RouterConfig {
     fn default() -> Self {
         Self {
+            free_pool: None,
+            pool_standby: false,
+            github_auto: false,
             enabled: false,
             mac_enabled: true,
             github_enabled: true,
@@ -434,6 +560,8 @@ impl Config {
             || raw.contains("BEGIN RSA PRIVATE KEY")
             || raw.contains("github_pat_")
             || raw.contains("ghp_")
+            || raw.contains("ghu_")
+            || raw.contains("ghr_")
         {
             return Err(ConfigError::SecretsInFile(
                 "embedded credential material".into(),
@@ -472,6 +600,9 @@ impl Config {
             );
         }
         validate_target(self.github.scope, &self.github.target, &mut errors);
+        if let Err(message) = crate::fixed::validate_config(self) {
+            errors.push(message);
+        }
         let repos = &self.github.repositories;
         if !repos.is_empty() {
             if self.github.scope != Scope::Repo
@@ -520,6 +651,21 @@ impl Config {
             errors.push("github.installation_id must be numeric".into());
         }
 
+        if self.github.device_public && self.github.device_app.is_none() {
+            errors.push("A public App needs a GitHub device sign-in.".into());
+        }
+        if let Some(slug) = &self.github.device_app {
+            if !crate::app_setup::device::valid_slug(slug)
+                || self.github.auth_mode != AuthMode::GithubApp
+                || self.github.app_organization.is_none()
+                || self.github.repositories.is_empty()
+                || crate::app_setup::numeric(&self.github.app_id).is_err()
+                || crate::app_setup::numeric(&self.github.installation_id).is_err()
+                || self.router.enabled
+            {
+                errors.push("Check the signed-in GitHub App and selected repositories.".into());
+            }
+        }
         if !self.github.key_slot.is_empty()
             && (self.github.key_slot.len() != 32
                 || !self.github.key_slot.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -527,8 +673,10 @@ impl Config {
             errors.push("Invalid App key reference".into());
         }
         let runners = &self.runners;
-        if !(1..=8).contains(&runners.max_concurrent) {
-            errors.push("runners.max_concurrent must be between 1 and 8".into());
+        if !(1..=MAX_RUNNERS).contains(&runners.max_concurrent) {
+            errors.push(format!(
+                "runners.max_concurrent must be between 1 and {MAX_RUNNERS}"
+            ));
         }
         if !(1..=12).contains(&runners.container_memory_gb) {
             errors.push("runners.container_memory_gb must be between 1 and 12".into());
@@ -585,6 +733,9 @@ impl Config {
         if cache.root_dir.trim().is_empty() {
             errors.push("cache.root_dir is required".into());
         }
+        if let Err(message) = crate::cache::pressure::validate_sources(cache) {
+            errors.push(message.into());
+        }
         if !(1..=200).contains(&cache.max_total_gb) {
             errors.push("cache.max_total_gb must be between 1 and 200".into());
         }
@@ -601,6 +752,37 @@ impl Config {
         }
 
         let router = &self.router;
+        if router.pool_standby
+            && (!router.free_pool.is_some_and(FreePool::hosted)
+                || crate::app_setup::numeric(&self.github.app_id).is_err()
+                || crate::app_setup::numeric(&self.github.installation_id).is_err())
+        {
+            errors.push(
+                "Offline standby requires an installed organization App and the free hosted pool."
+                    .into(),
+            );
+        }
+        if let Some(pool) = router.free_pool {
+            if router.enabled || router.github_auto || repos.is_empty() {
+                errors.push(
+                    "The self-hosted pool needs a Linux repository pool with Auto and Hybrid off."
+                        .into(),
+                );
+            }
+            if pool.hosted()
+                && (self.github.auth_mode != AuthMode::GithubApp
+                    || self.github.app_organization != Some(true)
+                    || (pool.github && !self.github.app_billing))
+            {
+                errors.push("Free hosted runners require a verified organization App and access to the provider's spending limits.".into());
+            }
+        }
+        if router.github_auto && (router.enabled || repos.is_empty()) {
+            errors.push(
+                "GitHub Auto needs a Linux repository pool with advanced Hybrid routing off."
+                    .into(),
+            );
+        }
         if [
             router.github_max_concurrent,
             router.blacksmith_max_concurrent,
@@ -662,9 +844,8 @@ impl Config {
                 ));
             }
             if provider.kind == ProviderKind::Local
-                && HOSTED_LABELS
-                    .iter()
-                    .any(|hosted| hosted.eq_ignore_ascii_case(&provider.label))
+                && (provider.label.eq_ignore_ascii_case("ubuntu-slim")
+                    || hosted_build_label(&provider.label))
             {
                 errors.push(format!(
                     "local provider label '{}' is a GitHub-hosted runner label. Use a private self-hosted label.",
@@ -672,7 +853,7 @@ impl Config {
                 ));
             }
             if provider.kind == ProviderKind::GithubFree
-                && !HOSTED_LABELS.contains(&provider.label.as_str())
+                && !FALLBACK_LABELS.contains(&provider.label.as_str())
             {
                 errors.push("Choose a GitHub-hosted fallback label".into());
             }
@@ -720,10 +901,14 @@ impl Config {
         let text = self.to_toml()?;
         // Supervisor hot reload must see either the previous or the complete policy.
         let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
         use std::io::Write;
         if let Err(err) = file
             .write_all(text.as_bytes())
@@ -755,11 +940,21 @@ impl Config {
         expand_tilde(&self.cache.root_dir)
     }
 
+    pub fn is_fixed(&self) -> bool {
+        self.github.auth_mode == AuthMode::Fixed
+    }
+
     pub fn local_label(&self) -> String {
+        if self.is_fixed() {
+            return "self-hosted".into();
+        }
         local_label(&self.providers)
     }
 
     pub fn default_overflow_label(&self) -> String {
+        if self.is_fixed() {
+            return self.local_label();
+        }
         default_overflow_label(&self.providers)
     }
 
@@ -898,7 +1093,7 @@ fn validate_target(scope: Scope, target: &str, errors: &mut Vec<String>) {
     }
 }
 
-fn is_github_login(value: &str) -> bool {
+pub(crate) fn is_github_login(value: &str) -> bool {
     let bytes = value.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 39
@@ -946,6 +1141,9 @@ fn valid_label(label: &str) -> bool {
 }
 
 pub fn route_yaml(config: &Config) -> String {
+    if config.is_fixed() {
+        return crate::workflow::runs_on(config);
+    }
     let mut yaml = String::from(
         "# MiniRunner route job. Paste this into a private repository workflow.\n# Set JOB_COUNT for independent shards. Blacksmith requires explicit opt-in.\n# Provider priority:\n",
     );
@@ -996,6 +1194,23 @@ mod tests {
         assert!(text.contains("private_repos_only = true"));
         assert!(!text.contains("ghp_"));
         assert!(!text.to_ascii_lowercase().contains("private_key"));
+    }
+
+    #[test]
+    fn linux_runtime_keys_round_trip_and_pin_the_expected_context() {
+        for (runtime, key, context) in [
+            (LinuxRuntime::Colima, "colima", "colima"),
+            (LinuxRuntime::OrbStack, "orbstack", "orbstack"),
+            (LinuxRuntime::Docker, "docker", "desktop-linux"),
+        ] {
+            let mut cfg = Config::default();
+            cfg.runners.linux_runtime = runtime;
+            let toml = cfg.to_toml().unwrap();
+            assert!(toml.contains(&format!("linux_runtime = \"{key}\"")));
+            assert_eq!(Config::parse(&toml).unwrap(), cfg);
+            assert_eq!(runtime.as_str(), key);
+            assert_eq!(runtime.docker_context(), Some(context));
+        }
     }
 
     #[test]
@@ -1080,6 +1295,40 @@ mod tests {
 
         config = Config::default();
         config.runners.min_idle = 3;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn routing_and_hosted_images_cannot_be_mistaken_for_free_local_capacity() {
+        let mut config = Config::default();
+        for label in [
+            "Ubuntu-Slim",
+            "ubuntu-24.04-arm",
+            "windows-11-arm",
+            "macos-26",
+        ] {
+            config.providers[0].label = label.into();
+            assert!(config.validate().is_err());
+        }
+        assert!(!hosted_build_label("ubuntu-slim"));
+        assert!(hosted_build_label("Ubuntu-24.04-ARM"));
+        assert!(!hosted_build_label("minirunner-linux"));
+    }
+
+    #[test]
+    fn auto_is_opt_in_and_separate_from_hybrid_and_single_target() {
+        let mut config: Config = toml::from_str(EXAMPLE_TOML).unwrap();
+        assert!(!config.router.github_auto);
+        config.router.github_auto = true;
+        assert!(config.validate().is_err());
+        config.github.scope = Scope::Repo;
+        config.github.target = "acme/api".into();
+        assert!(config.validate().is_err());
+        config.github.repositories = vec![config.github.target.clone()];
+        config.validate().unwrap();
+        let saved = toml::to_string(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&saved).unwrap(), config);
+        config.router.enabled = true;
         assert!(config.validate().is_err());
     }
 

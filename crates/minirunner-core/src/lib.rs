@@ -6,6 +6,8 @@ pub mod cache;
 pub mod config;
 pub mod connect;
 pub mod engine;
+pub mod fixed;
+pub mod free_pool;
 pub mod github;
 pub mod launchd;
 pub mod manifest;
@@ -14,6 +16,7 @@ pub mod router;
 pub mod runner;
 pub mod secrets;
 pub mod timeutil;
+pub mod workflow;
 
 pub use cache::{plan_eviction, plan_log_rotation, CacheKind, CacheRecord, EvictPlan};
 pub use config::{Config, Provider, ProviderKind};

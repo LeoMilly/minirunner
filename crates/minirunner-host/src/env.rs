@@ -1,6 +1,6 @@
 use minirunner_core::config::LinuxRuntime;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use minirunner_core::connect::{
     assess_environment, colima_vm_size, EnvironmentProbe, EnvironmentReport, Readiness,
@@ -22,8 +22,7 @@ pub fn collect_environment(root: PathBuf) -> EnvironmentReport {
     let (os_name, os_version) = host_os();
     let (disk_free_gb, disk_total_gb) = disk_usage_gb(&root).unwrap_or((0.0, 0.0));
     let memory = memory_reading();
-    let desktop = desktop_installed();
-    let runtimes = probe_runtimes(desktop, command_succeeds);
+    let runtimes = probe_runtimes(desktop_installed(), orbstack_installed(), tool_output);
     assess_environment(&EnvironmentProbe {
         os_name,
         os_version,
@@ -32,6 +31,21 @@ pub fn collect_environment(root: PathBuf) -> EnvironmentReport {
         disk_free_gb,
         disk_total_gb,
         runtimes,
+    })
+}
+
+pub(crate) fn engine_reachable(runtime: LinuxRuntime) -> bool {
+    runtime.docker_context().is_some_and(|context| {
+        command_succeeds(
+            &resolve_tool("docker"),
+            &[
+                "--context",
+                context,
+                "info",
+                "--format",
+                "{{.ServerVersion}}",
+            ],
+        )
     })
 }
 
@@ -67,6 +81,16 @@ pub(crate) fn installed_app(name: &str, executable: &str, query: &str) -> bool {
     read_command(search).is_some_and(|paths| paths.lines().any(|path| valid(Path::new(path))))
 }
 
+const ORBSTACK_ID: &str = "dev.kdrag0n.MacVirt";
+
+fn orbstack_installed() -> bool {
+    installed_app(
+        "OrbStack.app",
+        "OrbStack",
+        &format!(r#"kMDItemCFBundleIdentifier == "{ORBSTACK_ID}""#),
+    )
+}
+
 fn desktop_installed() -> bool {
     installed_app(
         "Docker.app",
@@ -75,40 +99,81 @@ fn desktop_installed() -> bool {
     )
 }
 
-fn probe_runtimes(desktop_installed: bool, check: impl Fn(&str, &[&str]) -> bool) -> Runtimes {
+// A dead VM can leave its host agent behind. In that state status fails
+// and another start is a no-op. Distinguish it from a stopped instance.
+fn listed_running(list: &str) -> bool {
+    list.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|p| p["name"] == "default" && p["status"] == "Running")
+}
+
+pub const COLIMA_RECOVERY: &str =
+    "colima stop && colima start --activate=false && docker --context colima info";
+
+pub const ORBSTACK_RECOVERY: &str = "orb restart docker && docker --context orbstack info";
+
+fn probe_runtimes(
+    desktop_installed: bool,
+    orbstack_installed: bool,
+    output: impl Fn(&str, &[&str]) -> Option<String>,
+) -> Runtimes {
     let docker = resolve_tool("docker");
     let colima = resolve_tool("colima");
-    let docker_cli = check(&docker, &["--version"]);
-    let engine = |runtime: LinuxRuntime| {
-        docker_cli
-            && check(
+    let docker_cli = output(&docker, &["--version"]).is_some();
+    let engine = |runtime: LinuxRuntime, installed: bool, running: bool| {
+        let stats = if docker_cli && installed {
+            output(
                 &docker,
                 &[
                     "--context",
                     runtime.docker_context().unwrap(),
                     "info",
                     "--format",
-                    "{{.ServerVersion}}",
+                    "{{.MemTotal}}",
                 ],
             )
+        } else {
+            None
+        };
+        RuntimeStatus {
+            installed,
+            running: running || stats.is_some(),
+            reachable: stats.is_some(),
+            vm_memory_bytes: stats
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0),
+        }
     };
-    let colima_installed = check(&colima, &["version"]);
-    let colima_running = colima_installed && check(&colima, &["status"]);
-    let desktop_reachable = desktop_installed && engine(LinuxRuntime::Docker);
-    let desktop_running =
-        desktop_reachable || (desktop_installed && check("pgrep", &["-x", "com.docker.backend"]));
+    let colima_installed = output(&colima, &["version"]).is_some();
+    let colima_running = colima_installed
+        && (output(&colima, &["status"]).is_some()
+            || output(&colima, &["list", "--json"]).is_some_and(|list| listed_running(&list)));
+    let colima = if colima_running {
+        engine(LinuxRuntime::Colima, true, true)
+    } else {
+        RuntimeStatus {
+            installed: colima_installed,
+            ..Default::default()
+        }
+    };
+    // A GUI can be open before its Docker socket responds. Never start an app
+    // or change the current Docker context just to check its status.
+    let app = |runtime, installed, process: &str| {
+        let mut status = engine(runtime, installed, false);
+        if installed && !status.reachable {
+            status.running = output("pgrep", &["-x", process]).is_some();
+        }
+        status
+    };
     Runtimes {
         docker_cli,
-        desktop: RuntimeStatus {
-            installed: desktop_installed,
-            running: desktop_running,
-            reachable: desktop_reachable,
-        },
-        colima: RuntimeStatus {
-            installed: colima_installed,
-            running: colima_running,
-            reachable: colima_running && engine(LinuxRuntime::Colima),
-        },
+        desktop: app(
+            LinuxRuntime::Docker,
+            desktop_installed,
+            "com.docker.backend",
+        ),
+        orbstack: app(LinuxRuntime::OrbStack, orbstack_installed, "OrbStack"),
+        colima,
     }
 }
 
@@ -186,21 +251,98 @@ fn parse_containers(output: &str) -> Result<Vec<Container>, ListError> {
 }
 
 pub fn install_colima(root: PathBuf) -> Result<ColimaSetupResult, String> {
+    prepare_colima(root, true)
+}
+
+/// Only used by the explicit CLI install command or after setup confirmation.
+/// The CLI executes the same allowlisted Homebrew commands shown in Rune.
+pub fn install_app(runtime: LinuxRuntime, root: PathBuf) -> Result<(), String> {
+    use crate::tools::Package;
+    if !cfg!(target_os = "macos") {
+        return Err("App installation requires macOS.".into());
+    }
+    let (installed, package) = match runtime {
+        LinuxRuntime::OrbStack => (orbstack_installed(), Package::OrbStack),
+        LinuxRuntime::Docker => (desktop_installed(), Package::Desktop),
+        LinuxRuntime::Colima => return Err("Use the Colima installer.".into()),
+    };
+    if !installed {
+        let brew = resolve_tool("brew");
+        let result = Command::new(&brew)
+            .args(package.command().split_ascii_whitespace().skip(1))
+            .env("PATH", tool_path())
+            .status()
+            .map_err(|_| {
+                format!(
+                    "Install Homebrew or download {} from {}.",
+                    package.name(),
+                    package.source()
+                )
+            })?;
+        if !result.success() {
+            return Err(format!("Homebrew could not install {}.", package.name()));
+        }
+    } else if engine_reachable(runtime) {
+        return Ok(());
+    }
+    start_runtime(runtime, root)
+}
+
+/// Starting an installed engine must never silently install tools, even when
+/// the environment changes between probing and clicking Start.
+pub fn start_runtime(runtime: LinuxRuntime, root: PathBuf) -> Result<(), String> {
+    match runtime {
+        LinuxRuntime::Colima => {
+            let setup = prepare_colima(root, false)?;
+            if setup.ok {
+                Ok(())
+            } else {
+                Err(setup.detail)
+            }
+        }
+        LinuxRuntime::OrbStack => open_engine(runtime, ORBSTACK_ID),
+        LinuxRuntime::Docker => open_engine(runtime, "com.docker.docker"),
+    }
+}
+
+fn open_engine(runtime: LinuxRuntime, bundle: &str) -> Result<(), String> {
+    let name = runtime.display_name();
+    if !Command::new("/usr/bin/open")
+        .args(["-b", bundle])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Err(format!("Open {name} and recheck the engine."));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < deadline {
+        if engine_reachable(runtime) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    Err(format!(
+        "{name} is still starting. Recheck when the engine is ready."
+    ))
+}
+
+fn prepare_colima(root: PathBuf, install: bool) -> Result<ColimaSetupResult, String> {
     if !cfg!(target_os = "macos") {
         return Err("Colima setup runs on macOS.".into());
     }
     let mut log = String::new();
-    let brew = resolve_tool("brew");
-    if !command_succeeds(&brew, &["--version"]) {
-        return Err(
-            "Homebrew is not installed. Install Homebrew, then install Colima again.".into(),
-        );
-    }
     let colima = resolve_tool("colima");
     let docker = resolve_tool("docker");
     let needs_packages =
         !command_succeeds(&colima, &["version"]) || !command_succeeds(&docker, &["--version"]);
     if needs_packages {
+        if !install {
+            return Err("Colima or Docker CLI is missing. Recheck your tools.".into());
+        }
+        let brew = resolve_tool("brew");
+        if !command_succeeds(&brew, &["--version"]) {
+            return Err("Install Homebrew from https://brew.sh, then try again.".into());
+        }
         let output = run_logged(&brew, &["install", "colima", "docker"], &mut log)?;
         if !output {
             return Ok(ColimaSetupResult {
@@ -212,7 +354,9 @@ pub fn install_colima(root: PathBuf) -> Result<ColimaSetupResult, String> {
         }
     }
     let colima = resolve_tool("colima");
-    if !command_succeeds(&colima, &["status"]) {
+    if !command_succeeds(&colima, &["status"])
+        && !tool_output(&colima, &["list", "--json"]).is_some_and(|list| listed_running(&list))
+    {
         let reading = memory_reading();
         let (cpus, memory) = colima_vm_size(reading.total_gb, reading.available_gb);
         let cpu = cpus.to_string();
@@ -248,7 +392,7 @@ pub fn install_colima(root: PathBuf) -> Result<ColimaSetupResult, String> {
         detail: if ok {
             "Colima is running.".into()
         } else {
-            "Colima is installed, but the environment check did not see it running.".into()
+            format!("Docker did not respond. Check docker context ls. If no other jobs are running, restart Colima with {COLIMA_RECOVERY}")
         },
         log,
         environment,
@@ -298,6 +442,10 @@ fn host_os() -> (String, String) {
 }
 
 pub(crate) fn command_succeeds(program: &str, args: &[&str]) -> bool {
+    tool_output(program, args).is_some()
+}
+
+fn tool_output(program: &str, args: &[&str]) -> Option<String> {
     let mut command = if Path::new(program)
         .file_name()
         .is_some_and(|n| n == "docker")
@@ -313,39 +461,11 @@ pub(crate) fn command_succeeds(program: &str, args: &[&str]) -> bool {
     {
         command.env("PATH", tool_path());
     }
-    read_command(command).is_some()
+    read_command(command)
 }
 
-// Read stdout concurrently so a long container list cannot fill the pipe.
-// Only the short-lived diagnostic client is terminated on timeout.
 fn read_command(mut command: Command) -> Option<String> {
-    use std::time::{Duration, Instant};
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || std::io::read_to_string(stdout));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return if status.success() {
-                    reader.join().ok()?.ok()
-                } else {
-                    None
-                }
-            }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    minirunner_core::runner::read_tool(&mut command, 5)
 }
 
 fn command_line(program: &str, args: &[&str]) -> Option<String> {
@@ -497,7 +617,28 @@ mod tests {
     }
 
     #[test]
+    fn stale_colima_agent_needs_a_docker_check_and_is_not_treated_as_stopped() {
+        for (name, expected) in [
+            ("default", Readiness::Unreachable),
+            ("other", Readiness::Stopped),
+        ] {
+            let facts = probe_runtimes(false, false, |_, args| match args {
+                ["version"] | ["--version"] => Some("version".into()),
+                ["list", "--json"] => Some(format!(r#"{{"name":"{name}","status":"Running"}}"#)),
+                _ => None,
+            });
+            assert_eq!(facts.readiness(LinuxRuntime::Colima), expected);
+        }
+        assert!(!listed_running("invalid"));
+    }
+
+    #[test]
     fn cli_is_not_desktop_and_a_running_vm_needs_a_reachable_engine() {
+        fn probe_runtimes(installed: bool, check: impl Fn(&str, &[&str]) -> bool) -> Runtimes {
+            super::probe_runtimes(installed, false, |cmd, args| {
+                check(cmd, args).then(|| "8308367360\n".into())
+            })
+        }
         let probe = probe_runtimes(false, |_, args| !args.contains(&"colima"));
         assert_eq!(
             probe.readiness(LinuxRuntime::Docker),
@@ -523,6 +664,40 @@ mod tests {
             Readiness::Unreachable
         );
         assert_eq!(probe.readiness(LinuxRuntime::Colima), Readiness::Ready);
+        assert_eq!(probe.colima.vm_memory_bytes, Some(8_308_367_360));
+        assert_eq!(probe.colima.suggested_limits(16.), (1, 6));
+    }
+
+    #[test]
+    fn orbstack_requires_its_own_app_and_docker_context() {
+        let probe = |installed, cli, running, reachable: bool| {
+            probe_runtimes(false, installed, |_, args| match args {
+                ["--version"] if cli => Some("Docker".into()),
+                ["--context", "orbstack", "info", "--format", "{{.MemTotal}}"] => {
+                    assert!(installed && cli);
+                    reachable.then(|| "8308367360\n".into())
+                }
+                ["-x", "OrbStack"] if running => Some("42".into()),
+                ["version"] | ["--version"] | ["-x", "OrbStack"] => None,
+                _ => panic!("unexpected probe {args:?}"),
+            })
+        };
+        let orb = LinuxRuntime::OrbStack;
+        for (installed, cli, running, reachable, state) in [
+            (false, true, true, true, Readiness::MissingRuntime),
+            (true, false, true, true, Readiness::MissingCli),
+            (true, true, false, false, Readiness::Stopped),
+            (true, true, true, false, Readiness::Unreachable),
+            (true, true, false, true, Readiness::Ready),
+        ] {
+            let facts = probe(installed, cli, running, reachable);
+            assert_eq!(facts.readiness(orb), state);
+            assert!(!facts.desktop.installed && !facts.colima.installed);
+            assert_eq!(
+                facts.orbstack.vm_memory_bytes,
+                (state == Readiness::Ready).then_some(8_308_367_360)
+            );
+        }
     }
 
     #[test]
@@ -530,6 +705,7 @@ mod tests {
         for (runtime, name) in [
             (LinuxRuntime::Docker, "desktop-linux"),
             (LinuxRuntime::Colima, "colima"),
+            (LinuxRuntime::OrbStack, "orbstack"),
         ] {
             assert_eq!(
                 list_args(runtime),

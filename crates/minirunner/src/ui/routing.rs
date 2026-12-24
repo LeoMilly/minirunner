@@ -77,6 +77,202 @@ fn save(u: &mut Ui, _: &mut Tx) {
 }
 
 pub(super) fn settings(s: &Ui, t: tok::Theme) -> El {
+    let Some(snap) = &s.snapshot else {
+        return col();
+    };
+    let active = &snap.config.router;
+    if active.free_pool.is_some() {
+        return free_pool::settings(s, snap, t);
+    }
+    if active.enabled || s.advanced_policy {
+        let mut page = col().gap(14.);
+        if !active.enabled {
+            page = page.child(row().child(subtle(
+                "hide-policy",
+                visual::BACK,
+                s.tr("Runner selection", "러너 선택"),
+                t,
+                |u, _| {
+                    u.advanced_policy = false;
+                    if let Some(snap) = &u.snapshot {
+                        u.policy = snap.config.router.clone();
+                        u.routing = Fields::new(&u.policy);
+                    }
+                    u.notice.clear();
+                },
+            )));
+        }
+        return page.child(advanced(s, t));
+    }
+    let auto = active.github_auto;
+    let title = if auto {
+        s.tr("GitHub Auto", "GitHub 자동 배정")
+    } else {
+        s.tr("This Mac only", "이 Mac만")
+    };
+    let mut current = panel(t).gap(16.).child(
+        row()
+            .center_y()
+            .gap(12.)
+            .child(
+                row()
+                    .size(43., 43.)
+                    .center()
+                    .radius(12.)
+                    .fill(t.indicator.alpha(0.12))
+                    .child(icon(
+                        if auto { visual::ROUTE } else { visual::MAC },
+                        23.,
+                        t.indicator,
+                    )),
+            )
+            .child(
+                col()
+                    .grow(1.)
+                    .gap(4.)
+                    .child(heading(t, title))
+                    .child(caption(t, s.tr("Current configuration", "현재 설정"))),
+            )
+            .child(button(
+                "workflow",
+                s.tr("Open workflow", "워크플로 열기"),
+                t,
+                |u, _| {
+                    workflow::select(u, 0);
+                    workflow::switch(u, true);
+                },
+            )),
+    );
+    if auto {
+        current = current
+            .child(visual::rule(t))
+            .child(activity::signal(s, snap, t));
+    }
+    let mut page = col().gap(18.).child(current);
+    let explanation = if auto {
+        s.tr("New jobs use available slots first. After 90 seconds without an update, Auto sends jobs to GitHub. A missing or invalid variable stops the check.",
+            "새 작업은 이 Mac의 여유 슬롯부터 사용합니다. 90초 동안 갱신되지 않으면 GitHub에서 실행합니다. 변수가 없거나 형식이 잘못되면 배정을 중단합니다.")
+    } else {
+        s.tr("Jobs with this Mac’s label wait in GitHub until a local slot opens. Use GitHub Auto to send overflow to ubuntu-latest.",
+            "이 Mac 라벨이 붙은 작업은 여유 슬롯이 생길 때까지 GitHub에서 대기합니다. 자동 배정을 사용하면 남은 작업은 ubuntu-latest에서 실행됩니다.")
+    };
+    let node = |mark: &str, name: &str, value: &str| {
+        col()
+            .grow(1.)
+            .flex_basis(0.)
+            .min_w(0.)
+            .gap(9.)
+            .child(
+                row()
+                    .gap(7.)
+                    .center_y()
+                    .child(icon(mark, 17., t.indicator))
+                    .child(heading(t, name)),
+            )
+            .child(
+                text(value)
+                    .font(TextStyle::new(12.5, 490.).mono())
+                    .color(t.text_secondary)
+                    .truncate(),
+            )
+    };
+    let mut diagram = panel(t)
+        .gap(18.)
+        .child(
+            row()
+                .gap(15.)
+                .center_y()
+                .child(node(
+                    visual::FLOW,
+                    "GitHub Actions",
+                    if auto { "ubuntu-slim" } else { "runs-on" },
+                ))
+                .child(icon(visual::NEXT, 18., t.text_secondary))
+                .child(node(
+                    visual::MAC,
+                    s.tr("This Mac", "이 Mac"),
+                    &snap.config.local_label(),
+                ))
+                .child(icon(visual::NEXT, 18., t.text_secondary))
+                .child(if auto {
+                    node(
+                        visual::ROUTE,
+                        s.tr("Overflow", "여유 슬롯 부족"),
+                        "ubuntu-latest",
+                    )
+                } else {
+                    node(
+                        visual::PAUSE,
+                        s.tr("When busy", "여유 슬롯 부족"),
+                        s.tr("Queue", "대기"),
+                    )
+                }),
+        )
+        .child(visual::rule(t))
+        .child(caption(t, explanation));
+    if auto {
+        diagram=diagram.child(visual::hint(t,visual::ALERT,
+            s.tr("Hosted jobs can cost money. Update existing workflows to the local label before disabling Auto.",
+                "호스팅 작업에는 요금이 발생할 수 있습니다. 자동 배정을 끄기 전에 기존 워크플로를 로컬 라벨로 변경하세요.")));
+    }
+    page = page.child(diagram);
+    if snap.workers.is_empty() {
+        if !snap.config.github.repositories.is_empty() {
+            page = page.child(row().child(button(
+                "configure-pool",
+                s.tr("Set up free pool", "무료 러너 풀 설정"),
+                t,
+                |u, _| {
+                    open_setup(u, Some(false));
+                    u.github.pool = true;
+                },
+            )));
+        }
+        if uses_pool(snap) || auto {
+            page = page.child(row().child(primary(
+                "configure-auto",
+                if auto {
+                    s.tr("Set up local only", "이 Mac만 사용하도록 설정")
+                } else {
+                    s.tr("Set up GitHub Auto", "GitHub 자동 배정 설정")
+                },
+                move |u, _| open_setup(u, Some(!auto)),
+            )));
+        }
+    } else {
+        page = page.child(visual::hint(
+            t,
+            visual::PAUSE,
+            s.tr(
+                "Pause and wait for runners to finish before changing GitHub access.",
+                "GitHub 권한을 변경하려면 일시정지하고 러너가 모두 종료될 때까지 기다리세요.",
+            ),
+        ));
+    }
+    if !auto {
+        page = page.child(visual::rule(t)).child(row().child(subtle(
+            "advanced",
+            visual::TOOLS,
+            s.tr(
+                "Advanced · Hybrid budgets and provider limits",
+                "고급 · 하이브리드 예산과 공급자별 한도",
+            ),
+            t,
+            |u, _| u.advanced_policy = true,
+        )));
+    }
+    if !s.notice.is_empty() {
+        page = page.child(caption(t, &s.notice));
+    }
+    page
+}
+
+fn uses_pool(snap: &Snapshot) -> bool {
+    snap.config.runners.os_mode == minirunner_core::config::OsMode::Linux
+        && snap.config.github.scope == Scope::Repo
+}
+
+fn advanced(s: &Ui, t: tok::Theme) -> El {
     let p = &s.policy;
     let caption = |label: &str| {
         text(label)
@@ -84,24 +280,48 @@ pub(super) fn settings(s: &Ui, t: tok::Theme) -> El {
             .color(t.text_secondary)
             .wrap()
     };
-    let control = |key, label: &str, on, toggle: fn(&mut Ui)| {
+    let control = |key: &'static str, label: &str, on, toggle: fn(&mut Ui)| {
         row()
-            .gap(8.)
+            .key(key)
+            .role("switch")
+            .checked(on)
+            .focusable(true)
+            .label(label)
             .center_y()
-            .child(text(label).font(type_::BODY).color(t.text).grow(1.))
-            .child(button(
-                key,
-                if on {
-                    s.tr("●  On", "●  켜짐")
-                } else {
-                    s.tr("○  Off", "○  꺼짐")
-                },
-                t,
-                move |u, _| {
-                    toggle(u);
-                    u.notice.clear();
-                },
-            ))
+            .gap(10.)
+            .py(5.)
+            .px(6.)
+            .radius(8.)
+            .hover(t.hover)
+            .on_press(move |u: &mut Ui, _: &mut Tx| {
+                toggle(u);
+                u.notice.clear();
+            })
+            .child(
+                text(label)
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .min_w(0.)
+                    .grow(1.)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .size(36., 22.)
+                    .radius(11.)
+                    .fill(if on { brand() } else { t.control_off })
+                    .motion(tok::motion::SNAPPY)
+                    .child(
+                        rune::el()
+                            .key("knob")
+                            .size(18., 18.)
+                            .absolute(if on { 16. } else { 2. }, 2.)
+                            .fill(rune::Color::WHITE)
+                            .radius(9.)
+                            .shadow(1., 2., t.shadow)
+                            .motion(tok::motion::SNAPPY),
+                    ),
+            )
     };
     let number = |label: &str, content: El| {
         col()
@@ -135,8 +355,8 @@ pub(super) fn settings(s: &Ui, t: tok::Theme) -> El {
         "Blank limits use budget only. Zero blocks new assignments. Capped providers require fresh queue data.",
         "한도를 비우면 예산만 적용하고, 0이면 배정하지 않습니다. 한도를 지정하면 최신 대기열이 확인될 때만 배정합니다.",
     );
-    let mut panel = col()
-        .gap(10.)
+    let mut panel = panel(t)
+        .gap(11.)
         .child(control(
             "master",
             s.tr("Hybrid routing", "하이브리드 배정"),
@@ -190,19 +410,18 @@ pub(super) fn settings(s: &Ui, t: tok::Theme) -> El {
         "Each hosted build reserves 31 minutes. The slim check can incur charges. Set a spending limit with each provider.",
         "외부 빌드마다 31분을 예약합니다. slim 확인 작업에도 비용이 들 수 있습니다. 공급자별로 지출 한도를 설정하세요.",
     );
-    panel = panel.child(caption(charges)).child(button(
+    panel = panel.child(caption(charges)).child(row().child(primary(
         "save-priority",
         s.tr("Save priority", "배정 설정 저장"),
-        t,
         save,
-    ));
+    )));
     if !s.notice.is_empty() {
         panel = panel.child(caption(&s.notice));
     }
     panel
 }
 
-pub(super) fn overview(s: &Ui, snap: &Snapshot, t: tok::Theme) -> El {
+pub(super) fn providers(s: &Ui, snap: &Snapshot, t: tok::Theme) -> El {
     let p = &snap.config.router;
     let heading = |label: &str| text(label).font(TextStyle::new(16., 600.)).color(t.text);
     let note = |label: &str| {
@@ -250,29 +469,6 @@ pub(super) fn overview(s: &Ui, snap: &Snapshot, t: tok::Theme) -> El {
         .child(value(count(local_queue), t))
         .child(value(count(held.map(|r| r.local)), t))
         .child(value(snap.concurrency_cap.to_string(), t));
-    let available = if snap.config.github.repositories.is_empty() {
-        s.tr("Available", "배정 가능")
-    } else {
-        s.tr("Launch slots", "추가 생성 가능")
-    };
-    let metrics = row()
-        .gap(10.)
-        .child(metric(
-            s.tr("Running", "실행 중"),
-            snap.active_slots.to_string(),
-            t,
-        ))
-        .child(metric(
-            s.tr("Idle workers", "유휴 러너"),
-            snap.idle_slots.to_string(),
-            t,
-        ))
-        .child(metric(available, snap.free_slots.to_string(), t))
-        .child(metric(
-            s.tr("Limit / max", "현재 한도 / 최대"),
-            format!("{} / {}", snap.concurrency_cap, snap.max_concurrent),
-            t,
-        ));
     let labels = row()
         .gap(8.)
         .center_y()
@@ -314,27 +510,11 @@ pub(super) fn overview(s: &Ui, snap: &Snapshot, t: tok::Theme) -> El {
             "대기 수는 GitHub Actions 기준이며 예약은 최근 120초간 집계합니다. 확인할 수 없는 값은 —로 표시합니다.",
         )
     };
-    let resources = row()
-        .gap(10.)
-        .child(metric("CPU", format!("{:.0}%", snap.cpu_percent), t))
-        .child(metric(
-            s.tr("Memory", "메모리"),
-            format!("{:.0}%", snap.mem_used_percent),
-            t,
-        ))
-        .child(metric(
-            s.tr("Disk free", "디스크 여유 공간"),
-            format!("{:.1} GB", snap.disk_free_gb),
-            t,
-        ));
     let mut panel = col()
         .gap(12.)
-        .child(metrics)
-        .child(heading(s.tr("Connected repositories", "연결된 저장소")))
+        .child(heading(s.tr("Provider usage", "공급자별 사용량")))
         .child(providers)
-        .child(note(source))
-        .child(heading(s.tr("This Mac", "이 Mac")))
-        .child(resources);
+        .child(note(source));
     if let Some(minutes) = snap.billing_used_minutes {
         let bill = snap
             .billing_net_amount

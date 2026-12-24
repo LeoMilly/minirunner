@@ -57,3 +57,11 @@ assert 'allocate:' not in shared and 'runs-on: minirunner-linux' not in shared
 script = textwrap.dedent(shared.split("script: |\n")[1])
 subprocess.run(["node", str(root / "scripts/test-slim.cjs")], input=script,
                text=True, timeout=10, check=True)
+
+auto = (root / ".github/workflows/choose-runner.yml").read_text()
+assert "if: github.event.repository.private" in auto
+assert "vars.MINIRUNNER_CAPACITY" in auto
+assert "secrets." not in auto and "actions/checkout" not in auto
+subprocess.run(["node", str(root / "scripts/test-auto.cjs")],
+               input=textwrap.dedent(auto.split("script: |\n")[1]),
+               text=True, timeout=10, check=True)

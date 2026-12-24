@@ -4,10 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use zeroize::Zeroizing;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::app_setup::{Owner, Plan, Registration};
 use crate::config::{github_target_error, AuthMode, Config, Scope};
 
 pub const MANIFEST_TIMEOUT_SECS: u64 = 300;
@@ -35,7 +39,7 @@ pub struct PreparedManifest {
 
 pub struct CreatedApp {
     pub app_id: String,
-    pub pem: String,
+    pub pem: Zeroizing<String>,
     pub slug: String,
     pub html_url: String,
     pub name: String,
@@ -112,17 +116,22 @@ pub fn github_new_app_url(
     target: &str,
     state: &str,
 ) -> Result<String, ManifestError> {
-    if !is_state_token(state) {
-        return Err(ManifestError::State);
-    }
     if let Some(err) = github_target_error(scope, target) {
         return Err(ManifestError::Target(err));
     }
-    match scope {
-        Scope::Org => Ok(format!(
-            "https://github.com/organizations/{target}/settings/apps/new?state={state}"
+    registration_url((scope == Scope::Org).then_some(target), state)
+}
+
+fn registration_url(org: Option<&str>, state: &str) -> Result<String, ManifestError> {
+    if !is_state_token(state) {
+        return Err(ManifestError::State);
+    }
+    match org {
+        Some(login) if crate::config::is_github_login(login) => Ok(format!(
+            "https://github.com/organizations/{login}/settings/apps/new?state={state}"
         )),
-        Scope::Repo => Ok(format!(
+        Some(_) => Err(ManifestError::Target("Invalid organization login.".into())),
+        None => Ok(format!(
             "https://github.com/settings/apps/new?state={state}"
         )),
     }
@@ -134,26 +143,38 @@ pub fn prepare_manifest(
     port: u16,
     state: &str,
 ) -> Result<PreparedManifest, ManifestError> {
+    app_form(
+        github_new_app_url(scope, target, state)?,
+        port,
+        default_permissions(scope),
+    )
+}
+
+fn app_form(
+    action_url: String,
+    port: u16,
+    permissions: serde_json::Value,
+) -> Result<PreparedManifest, ManifestError> {
     if port == 0 {
         return Err(ManifestError::Message(
             "callback port is not bound yet".into(),
         ));
     }
-    let action_url = github_new_app_url(scope, target, state)?;
     let base = format!("http://127.0.0.1:{port}");
     let redirect_url = format!("{base}/callback");
     let setup_url = format!("{base}/setup");
     let manifest = serde_json::json!({
-        "name": format!("MiniRunner {}", &state[..6]),
+        // An App name outlives the login. Never publish a fragment of its CSRF secret.
+        "name": format!("MiniRunner {}", &generate_state()?[..10]),
         "url": "https://github.com",
         "description": "MiniRunner manages private self-hosted GitHub Actions runners on this Mac. After you create the app, install it only on your private organization or repository.",
         "public": false,
         "redirect_url": redirect_url,
         "setup_url": setup_url,
         "setup_on_update": false,
-        "callback_urls": [redirect_url],
         "request_oauth_on_install": false,
-        "default_permissions": default_permissions(scope),
+        "hook_attributes": {"active":false},
+        "default_permissions": permissions,
         "default_events": []
     });
     let manifest_json = serde_json::to_string_pretty(&manifest)
@@ -189,12 +210,20 @@ pub fn start_page_html(action_url: &str, manifest_json: &str) -> String {
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MiniRunner</title>
+<style>
+:root {{ color-scheme:light dark; font:16px/1.6 system-ui }}
+body {{ margin:16vh auto; max-width:27em; padding:1.5em }}
+h1 {{ font-size:19px; letter-spacing:-.4px }}
+</style>
 </head>
 <body>
-<p>MiniRunner is opening GitHub so you can create a private app. Install it on selected private repositories only.</p>
+<h1>MiniRunner</h1>
+<p>Opening GitHub…</p><p lang="ko">GitHub로 이동합니다…</p>
 <form id="minirunner-manifest" method="post" action="{action}">
-<textarea name="manifest">{manifest}</textarea>
+<textarea hidden name="manifest">{manifest}</textarea>
+<noscript><button type="submit">Continue to GitHub</button></noscript>
 </form>
 <script>document.getElementById("minirunner-manifest").submit();</script>
 </body>
@@ -205,12 +234,38 @@ pub fn start_page_html(action_url: &str, manifest_json: &str) -> String {
     )
 }
 
+/// The browser completes the installation. Selection and approval stay in
+/// MiniRunner. Keep this page self-contained and independent of callback data.
 pub fn setup_page_html() -> &'static str {
     r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>MiniRunner</title></head>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MiniRunner</title>
+<style>
+:root { color-scheme:light dark; font:16px/1.6 -apple-system,system-ui,sans-serif;
+  --bg:#f5f7fb; --card:#fff; --ink:#182134; --muted:#53627a; --line:#dce2ed }
+@media (prefers-color-scheme:dark) {
+  :root { --bg:#101218; --card:#1a1d26; --ink:#f3f6fc; --muted:#a9b4ca; --line:#303646 }
+}
+body { background:var(--bg); color:var(--ink); margin:0; min-height:100svh; display:grid; place-items:center }
+main { max-width:25em; margin:1em; padding:2em; background:var(--card); border:1px solid var(--line); border-radius:18px }
+header { display:flex; align-items:center; gap:10px; font-size:18px; font-weight:700 }
+span { display:grid; place-items:center; color:white; border-radius:10px; width:34px; height:34px; background:linear-gradient(135deg,#168de9,#635be9) }
+h1,h2 { font-size:20px; letter-spacing:-.45px; margin:1.3em 0 .35em }
+h2 { border-top:1px solid var(--line); padding-top:1.1em }
+p { color:var(--muted); margin:0; word-break:keep-all }
+</style>
+</head>
 <body>
-<p>GitHub finished the install step. Return to MiniRunner and detect the installation id. Install the app only on a private organization or repository.</p>
+<main>
+<header><span aria-hidden="true">✓</span> MiniRunner</header>
+<h1>Return to MiniRunner</h1>
+<p>Review your selected repositories in the app or terminal. Runners start after you approve. You can close this tab.</p>
+<section lang="ko"><h2>MiniRunner로 돌아가세요</h2>
+<p>앱이나 터미널에서 선택한 저장소를 검토하고 승인하면 러너가 시작됩니다. 이 탭은 닫아도 됩니다.</p></section>
+</main>
 </body>
 </html>
 "#
@@ -249,7 +304,7 @@ pub fn http_response(status: u16, content_type: &str, body: &str) -> String {
         _ => "Error",
     };
     format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCache-Control: no-store\r\n\r\n{body}",
         body.len()
     )
 }
@@ -269,7 +324,7 @@ pub fn route_request(raw: &str) -> Result<LocalRoute, ManifestError> {
         "/start" => Ok(LocalRoute::Start),
         "/setup" => Ok(LocalRoute::Setup),
         "/callback" => {
-            let query = parse_query(query);
+            let query = parse_query(query)?;
             let code = query.get("code").cloned().unwrap_or_default();
             let state = query.get("state").cloned().unwrap_or_default();
             if code.is_empty() || state.is_empty() {
@@ -283,16 +338,21 @@ pub fn route_request(raw: &str) -> Result<LocalRoute, ManifestError> {
     }
 }
 
-fn parse_query(query: &str) -> BTreeMap<String, String> {
+fn parse_query(query: &str) -> Result<BTreeMap<String, String>, ManifestError> {
     let mut map = BTreeMap::new();
     if query.is_empty() {
-        return map;
+        return Ok(map);
     }
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(percent_decode(key), percent_decode(value));
+        if map
+            .insert(percent_decode(key), percent_decode(value))
+            .is_some()
+        {
+            return Err(ManifestError::Message("ambiguous callback".into()));
+        }
     }
-    map
+    Ok(map)
 }
 
 fn percent_decode(input: &str) -> String {
@@ -337,48 +397,39 @@ pub fn install_url(slug: &str) -> String {
 }
 
 pub fn parse_conversion(body: &str) -> Result<CreatedApp, ManifestError> {
-    let value: serde_json::Value =
-        serde_json::from_str(body).map_err(|err| ManifestError::Parse(err.to_string()))?;
-    let app_id = value
-        .get("id")
-        .and_then(json_id)
+    // Ignore client secrets and webhook credentials without copying them into a JSON tree.
+    #[derive(Deserialize)]
+    struct Conversion {
+        id: serde_json::Value,
+        slug: String,
+        html_url: Option<String>,
+        name: Option<String>,
+        public: Option<bool>,
+        pem: String,
+    }
+    let value: Conversion = serde_json::from_str(body)
+        .map_err(|_| ManifestError::Parse("invalid manifest conversion".into()))?;
+    let pem = Zeroizing::new(value.pem);
+    if value.public == Some(true) {
+        return Err(ManifestError::Parse("expected a private GitHub App".into()));
+    }
+    let app_id = json_id(&value.id)
+        .filter(|id| crate::app_setup::numeric(id).is_ok())
         .ok_or_else(|| ManifestError::Parse("id missing".into()))?;
-    let pem = value
-        .get("pem")
-        .and_then(|item| item.as_str())
-        .unwrap_or("")
-        .to_string();
     if !pem.contains("PRIVATE KEY") {
         return Err(ManifestError::Parse(
             "private key is missing from the conversion response".into(),
         ));
     }
-    let slug = value
-        .get("slug")
-        .and_then(|item| item.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if slug.is_empty()
-        || slug.contains('/')
-        || slug.contains("..")
-        || !slug
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-    {
-        return Err(ManifestError::Parse("slug missing".into()));
+    let slug = value.slug;
+    if !crate::app_setup::device::valid_slug(&slug) {
+        return Err(ManifestError::Parse("invalid app slug".into()));
     }
     let html_url = value
-        .get("html_url")
-        .and_then(|item| item.as_str())
+        .html_url
         .filter(|url| url.starts_with("https://"))
-        .map(str::to_string)
         .unwrap_or_else(|| format!("https://github.com/apps/{slug}"));
-    let name = value
-        .get("name")
-        .and_then(|item| item.as_str())
-        .unwrap_or("MiniRunner")
-        .to_string();
+    let name = value.name.unwrap_or_else(|| "MiniRunner".into());
     Ok(CreatedApp {
         app_id,
         pem,
@@ -405,10 +456,12 @@ pub async fn exchange_manifest_code(code: &str) -> Result<CreatedApp, ManifestEr
         .await
         .map_err(|_| ManifestError::Message("Manifest exchange failed".into()))?;
     let status = response.status().as_u16();
-    let body = response
-        .text()
-        .await
-        .map_err(|_| ManifestError::Message("Manifest exchange failed".into()))?;
+    let body = Zeroizing::new(
+        response
+            .text()
+            .await
+            .map_err(|_| ManifestError::Message("Manifest exchange failed".into()))?,
+    );
     if status >= 300 {
         return Err(ManifestError::Message(format!(
             "GitHub manifest exchange returned HTTP {status}"
@@ -493,6 +546,7 @@ pub fn apply_created_app(config: &mut Config, scope: Scope, target: &str, app_id
     config.github.scope = scope;
     config.github.target = target.to_string();
     config.github.auth_mode = AuthMode::GithubApp;
+    config.github.fixed = None;
     config.github.app_id = app_id.to_string();
     config.github.private_repos_only = true;
 }
@@ -526,6 +580,17 @@ fn json_id(value: &serde_json::Value) -> Option<String> {
 }
 
 pub async fn private_repositories(token: &str) -> Result<Vec<String>, String> {
+    accessible_repositories(token, None).await
+}
+
+pub async fn accessible_repositories(
+    token: &str,
+    device_installation: Option<u64>,
+) -> Result<Vec<String>, String> {
+    let path = device_installation.map_or_else(
+        || "installation".to_owned(),
+        |id| format!("user/installations/{id}"),
+    );
     let client = reqwest::Client::builder()
         .user_agent("MiniRunner")
         .timeout(std::time::Duration::from_secs(15))
@@ -535,7 +600,7 @@ pub async fn private_repositories(token: &str) -> Result<Vec<String>, String> {
     for page in 1.. {
         let data: serde_json::Value = client
             .get(format!(
-                "https://api.github.com/installation/repositories?per_page=100&page={page}"
+                "https://api.github.com/{path}/repositories?per_page=100&page={page}"
             ))
             .bearer_auth(token)
             .send()
@@ -567,29 +632,121 @@ pub async fn private_repositories(token: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-fn reviewed_manifest(
-    plan: &crate::app_setup::Plan,
+fn reviewed_manifest(plan: &Plan, port: u16, state: &str) -> Result<PreparedManifest, String> {
+    plan.validate()?;
+    let url = registration_url(plan.organization.then_some(plan.owner()), state)
+        .map_err(|e| e.to_string())?;
+    app_form(url, port, plan.permissions()).map_err(|e| e.to_string())
+}
+
+fn quick_manifest(
+    owner: &Registration,
     port: u16,
     state: &str,
 ) -> Result<PreparedManifest, String> {
-    plan.validate()?;
-    let (scope, target) = if plan.organization {
-        (Scope::Org, plan.owner())
-    } else {
-        (Scope::Repo, plan.repositories[0].as_str())
+    let org = match &owner.owner {
+        Owner::Personal => None,
+        Owner::Organization(login) => Some(login.as_str()),
     };
-    let mut m = prepare_manifest(scope, target, port, state).map_err(|e| e.to_string())?;
-    let mut data: serde_json::Value =
-        serde_json::from_str(&m.manifest_json).map_err(|e| e.to_string())?;
-    data["hook_attributes"] = serde_json::json!({"active":false});
-    data["default_permissions"] = plan.permissions();
-    m.manifest_json = data.to_string();
-    m.start_html = start_page_html(&m.action_url, &m.manifest_json);
-    Ok(m)
+    let url = registration_url(org, state).map_err(|e| e.to_string())?;
+    app_form(url, port, owner.permissions()).map_err(|e| e.to_string())
+}
+
+/// A hint from the local UI can end the browser wait. The GitHub API remains
+/// the sole authority for the installation ID, owner and repository selection.
+#[derive(Clone)]
+pub struct PendingInstallation {
+    url: String,
+    check: Arc<AtomicBool>,
+}
+
+impl PendingInstallation {
+    pub fn for_app(slug: &str) -> Result<Self, String> {
+        if !crate::app_setup::device::valid_slug(slug) {
+            return Err("Invalid GitHub App name.".into());
+        }
+        Ok(Self {
+            url: install_url(slug),
+            check: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn check_now(&self) {
+        self.check.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn connect(
+    owner: &Registration,
+    cancel: &AtomicBool,
+) -> Result<crate::app_setup::Candidate, String> {
+    connect_with_progress(owner, cancel, |_| {})
+}
+
+pub fn connect_with_progress(
+    owner: &Registration,
+    cancel: &AtomicBool,
+    created: impl FnOnce(PendingInstallation),
+) -> Result<crate::app_setup::Candidate, String> {
+    register(
+        |port, state| quick_manifest(owner, port, state),
+        cancel,
+        created,
+    )
 }
 
 /// Called only from the reviewed registration action on a dedicated setup thread.
-pub fn login(plan: &crate::app_setup::Plan) -> Result<crate::app_setup::Candidate, String> {
+pub fn login(plan: &Plan) -> Result<crate::app_setup::Candidate, String> {
+    register(
+        |port, state| reviewed_manifest(plan, port, state),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+}
+
+fn register(
+    form: impl FnOnce(u16, &str) -> Result<PreparedManifest, String>,
+    cancel: &AtomicBool,
+    created: impl FnOnce(PendingInstallation),
+) -> Result<crate::app_setup::Candidate, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    register_with(
+        form,
+        cancel,
+        created,
+        |url| {
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg(url)
+                .status()
+                .map_err(|_| "Could not open GitHub".to_owned())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("Could not open GitHub".into())
+            }
+        },
+        |code| {
+            runtime
+                .block_on(exchange_manifest_code(code))
+                .map_err(|e| e.to_string())
+        },
+    )
+}
+
+fn register_with(
+    form: impl FnOnce(u16, &str) -> Result<PreparedManifest, String>,
+    cancel: &AtomicBool,
+    created: impl FnOnce(PendingInstallation),
+    open: impl FnOnce(&str) -> Result<(), String>,
+    exchange: impl Fn(&str) -> Result<CreatedApp, String>,
+) -> Result<crate::app_setup::Candidate, String> {
     use crate::app_setup::{Candidate, Key};
     use std::{
         io::Write,
@@ -600,22 +757,26 @@ pub fn login(plan: &crate::app_setup::Plan) -> Result<crate::app_setup::Candidat
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let state = generate_state().map_err(|e| e.to_string())?;
-    let html = reviewed_manifest(plan, port, &state)?.start_html;
+    let html = form(port, &state)?.start_html;
     let path = format!("/start/{}", generate_state().map_err(|e| e.to_string())?);
-    let status = std::process::Command::new("open")
-        .arg(format!("http://127.0.0.1:{port}{path}"))
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("Could not open GitHub".into());
+    if cancel.load(Ordering::Relaxed) {
+        return Err("GitHub setup canceled.".into());
     }
+    open(&format!("http://127.0.0.1:{port}{path}"))?;
     let deadline = Instant::now() + Duration::from_secs(MANIFEST_TIMEOUT_SECS);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let mut pending: Option<PendingInstallation> = None;
+    let mut on_create = Some(created);
     let mut app = None;
     while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("GitHub setup canceled.".into());
+        }
+        if pending
+            .as_ref()
+            .is_some_and(|p| p.check.load(Ordering::Relaxed))
+        {
+            break;
+        }
         let (mut stream, _) = match listener.accept() {
             Ok(pair) => pair,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -644,7 +805,7 @@ pub fn login(plan: &crate::app_setup::Plan) -> Result<crate::app_setup::Candidat
         let mut reply = |body: &str| {
             let _ = stream.write_all(http_response(200, "text/html", body).as_bytes());
         };
-        if raw.starts_with(&format!("GET {path} HTTP/")) {
+        if app.is_none() && raw.starts_with(&format!("GET {path} HTTP/")) {
             reply(&html);
             continue;
         }
@@ -652,32 +813,33 @@ pub fn login(plan: &crate::app_setup::Plan) -> Result<crate::app_setup::Candidat
             Ok(LocalRoute::Callback { code, state: got })
                 if app.is_none() && states_match(&state, &got) =>
             {
-                let created = runtime
-                    .block_on(exchange_manifest_code(&code))
-                    .map_err(|e| e.to_string())?;
-                if !created
-                    .slug
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                {
-                    return Err("Invalid app slug".into());
+                let created = exchange(&code)?;
+                let installation = PendingInstallation::for_app(&created.slug)?;
+                let url = installation.url();
+                let _ = stream.write_all(format!(
+                    "HTTP/1.1 303 See Other\r\nLocation: {url}\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                ).as_bytes());
+                if let Some(notify) = on_create.take() {
+                    notify(installation.clone());
                 }
-                let _=stream.write_all(format!("HTTP/1.1 303 See Other\r\nLocation: {}\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",install_url(&created.slug)).as_bytes());
+                pending = Some(installation);
                 app = Some(created);
             }
             Ok(LocalRoute::Setup) if app.is_some() => {
-                reply("Return to MiniRunner to verify access. Runners have not been enabled by this setup.");
-                let created = app.take().unwrap();
-                return Ok(Candidate {
-                    app_id: created.app_id,
-                    installation_id: None,
-                    key: Key::new(created.pem),
-                });
+                reply(setup_page_html());
+                break;
             }
             _ => reply("Invalid MiniRunner callback."),
         }
     }
-    Err("GitHub setup timed out. Retry in MiniRunner.".into())
+    // Installation approval can take longer than the callback window. Once
+    // GitHub issued the key, keep it in memory for the normal verification retry.
+    let created = app.ok_or("GitHub setup timed out. Retry in MiniRunner.")?;
+    Ok(Candidate {
+        app_id: created.app_id,
+        installation_id: None,
+        key: Key::new(created.pem),
+    })
 }
 
 #[cfg(test)]
@@ -685,6 +847,177 @@ mod tests {
     use super::*;
 
     const STATE: &str = "00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn loopback_requires_the_secret_and_never_trusts_the_browser_installation_id() {
+        use std::{io::Write, net::TcpStream, sync::mpsc, thread, time::Duration};
+        for manual in [false, true] {
+            let (opened, browser) = mpsc::channel();
+            let (created, progress) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&cancel);
+            let worker = thread::spawn(move || {
+                register_with(
+                    |port, state| {
+                        quick_manifest(
+                            &Registration {
+                                owner: Owner::Personal,
+                                free_pool: None,
+                                github_auto: false,
+                            },
+                            port,
+                            state,
+                        )
+                    },
+                    &stop,
+                    |pending| created.send(pending).unwrap(),
+                    |url| {
+                        opened.send(url.to_owned()).unwrap();
+                        Ok(())
+                    },
+                    |code| {
+                        assert_eq!(code, "example-code");
+                        parse_conversion(r#"{"id":42,"slug":"minirunner-test","pem":"PRIVATE KEY placeholder","client_secret":"ignored"}"#)
+                            .map_err(|e| e.to_string())
+                    },
+                )
+            });
+            let timeout = Duration::from_secs(5);
+            let url = browser.recv_timeout(timeout).unwrap();
+            let (host, path) = url
+                .strip_prefix("http://127.0.0.1:")
+                .unwrap()
+                .split_once('/')
+                .unwrap();
+            let host = format!("127.0.0.1:{host}");
+            let get = |path: &str| {
+                let mut socket = TcpStream::connect(&host).unwrap();
+                socket.set_read_timeout(Some(timeout)).unwrap();
+                write!(socket, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+                let mut response = String::new();
+                socket.read_to_string(&mut response).unwrap();
+                response
+            };
+            assert!(!get("/start").contains("manifest"));
+            assert!(!get("/setup?installation_id=123").contains("Return to MiniRunner"));
+            let start = get(&format!("/{path}"));
+            assert!(start.contains("Cache-Control: no-store"));
+            assert!(start.contains("https://github.com/settings/apps/new?state="));
+            let state = start
+                .split_once("new?state=")
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap();
+            assert!(is_state_token(state));
+            let callback = format!("/callback?code=example-code&state={state}");
+            assert!(!get(&format!("{callback}0")).contains("Location:"));
+            assert!(!get(&format!("{callback}&state={state}")).contains("Location:"));
+            let redirect = get(&callback);
+            let pending = progress.recv_timeout(timeout).unwrap();
+            assert_eq!(
+                pending.url(),
+                "https://github.com/apps/minirunner-test/installations/new"
+            );
+            assert!(redirect.starts_with("HTTP/1.1 303"));
+            assert!(redirect.contains(&format!("Location: {}", pending.url())));
+            assert!(!redirect.contains("PRIVATE KEY"));
+            assert!(!get(&callback).contains("Location:"));
+            if manual {
+                pending.check_now();
+            } else {
+                let done = get("/setup?installation_id=123&setup_action=install");
+                assert!(done.contains("Return to MiniRunner"));
+                assert!(!done.contains("PRIVATE KEY"));
+            }
+            let candidate = worker.join().unwrap().unwrap();
+            assert_eq!(candidate.app_id, "42");
+            assert_eq!(candidate.installation_id, None);
+        }
+    }
+
+    #[test]
+    fn canceled_registration_never_opens_a_browser_and_public_conversions_are_rejected() {
+        let result = register_with(
+            |port, state| {
+                quick_manifest(
+                    &Registration {
+                        owner: Owner::Personal,
+                        free_pool: None,
+                        github_auto: false,
+                    },
+                    port,
+                    state,
+                )
+            },
+            &AtomicBool::new(true),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+        );
+        assert!(result.is_err());
+        assert!(PendingInstallation::for_app("name/other").is_err());
+        assert!(parse_conversion(
+            r#"{"id":42,"slug":"minirunner-test","public":true,"pem":"PRIVATE KEY placeholder"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn quick_form_never_asks_for_variables_or_organization_runner_permissions() {
+        for org in [Owner::Personal, Owner::Organization("acme".into())] {
+            let m = quick_manifest(
+                &Registration {
+                    owner: org.clone(),
+                    free_pool: None,
+                    github_auto: false,
+                },
+                8123,
+                STATE,
+            )
+            .unwrap();
+            assert_eq!(
+                m.action_url.contains("/organizations/acme/"),
+                org != Owner::Personal
+            );
+            let data: serde_json::Value = serde_json::from_str(&m.manifest_json).unwrap();
+            assert_eq!(
+                data["default_permissions"],
+                serde_json::json!({
+                    "actions": "read", "metadata": "read", "administration": "write"
+                })
+            );
+            assert_eq!(data["public"], false);
+            assert_eq!(data["hook_attributes"]["active"], false);
+            assert_eq!(data["default_events"], serde_json::json!([]));
+            assert_eq!(data["request_oauth_on_install"], false);
+            assert!(data.get("callback_urls").is_none());
+            assert!(!m.manifest_json.contains(STATE));
+            assert_ne!(data["name"], format!("MiniRunner {}", &STATE[..6]));
+            assert_eq!(data["setup_url"], "http://127.0.0.1:8123/setup");
+        }
+        assert!(quick_manifest(
+            &Registration {
+                owner: Owner::Organization("evil/target".into()),
+                free_pool: None,
+                github_auto: false
+            },
+            8123,
+            STATE
+        )
+        .is_err());
+        assert!(quick_manifest(
+            &Registration {
+                owner: Owner::Personal,
+                free_pool: None,
+                github_auto: false
+            },
+            8123,
+            "bad"
+        )
+        .is_err());
+    }
 
     #[test]
     fn org_manifest_posts_to_the_organization_form_with_runner_permissions() {
@@ -759,6 +1092,17 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn browser_confirmation_is_self_contained_and_requires_local_approval() {
+        let page = setup_page_html();
+        assert!(page.contains("after you approve") && page.contains("검토하고 승인"));
+        assert!(!page.contains("http") && !page.contains("<script"));
+        assert!(!page.contains("code=") && !page.contains("state="));
+        let response = http_response(200, "text/html", page);
+        assert!(response.contains(&format!("Content-Length: {}", page.len())));
+        assert!(response.contains("Cache-Control: no-store"));
     }
 
     #[test]
@@ -860,6 +1204,8 @@ fn reviewed_form_separates_owner_and_runner_scope() {
     let mut plan = crate::app_setup::Plan {
         organization: true,
         repositories: vec!["acme/web".into()],
+        free_pool: None,
+        github_auto: false,
         hybrid: false,
         publish: false,
         billing: false,

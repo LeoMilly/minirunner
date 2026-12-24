@@ -30,6 +30,7 @@ pub enum PauseReason {
     Memory,
     DiskFloor,
     Manual,
+    Access,
     Drain,
 }
 
@@ -40,6 +41,7 @@ impl PauseReason {
             Self::Memory => "memory",
             Self::DiskFloor => "disk_floor",
             Self::Manual => "manual",
+            Self::Access => "github_access",
             Self::Drain => "drain",
         }
     }
@@ -108,6 +110,7 @@ pub struct HysteresisController {
     pause_when_user_active: bool,
     cooldown_samples: u32,
     configured_max: u32,
+    fixed_runners: bool,
     over_streak: u32,
     under_streak: u32,
     paused: bool,
@@ -123,6 +126,7 @@ impl HysteresisController {
             pause_when_user_active: false,
             cooldown_samples: 3,
             configured_max: 1,
+            fixed_runners: false,
             over_streak: 0,
             under_streak: 0,
             paused: false,
@@ -142,6 +146,7 @@ impl HysteresisController {
         self.pause_when_user_active = config.scaling.pause_when_user_active;
         self.cooldown_samples = config.scaling.cooldown_samples.max(1);
         self.configured_max = config.runners.max_concurrent;
+        self.fixed_runners = config.is_fixed();
     }
 
     pub fn is_paused(&self) -> bool {
@@ -184,8 +189,16 @@ impl HysteresisController {
         // Scale down before the sustained-pressure pause. Keep one slot during
         // transient spikes so a single sample cannot stop the entire idle pool.
         let headroom = (1.0 - sample.cpu_percent / self.cpu_pause_percent).clamp(0.0, 1.0);
-        let mut max_concurrent = (self.configured_max as f32 * headroom).ceil() as u32;
-        max_concurrent = max_concurrent.max(1);
+        let slots = self.configured_max as f32;
+        let capacity = if self.fixed_runners {
+            // The original two-listener setup sheds its first slot halfway to
+            // the CPU pause threshold. Keep that point for larger fixed fleets:
+            // otherwise even 10% CPU can repeatedly retire an idle runner of eight.
+            (slots - 1.) * (2. * headroom)
+        } else {
+            slots * headroom
+        };
+        let mut max_concurrent = (capacity.ceil() as u32).min(self.configured_max).max(1);
         if self.pause_when_user_active && sample.user_active {
             max_concurrent = max_concurrent.min(1);
         }
@@ -542,6 +555,54 @@ mod tests {
                 cap
             );
         }
+    }
+
+    #[test]
+    fn fixed_capacity_is_stable_at_low_load_and_still_sheds_slots_under_pressure() {
+        let mut scaler = controller();
+        for count in 1..=crate::config::MAX_RUNNERS {
+            scaler.apply_config(&crate::fixed::test_config_with_count(count));
+            for cpu in [0., 12., 24., 39., 18.] {
+                assert_eq!(
+                    scaler
+                        .observe(&hot(cpu, PressureLevel::Normal))
+                        .max_concurrent(),
+                    count
+                );
+            }
+            assert_eq!(
+                scaler
+                    .observe(&hot(40., PressureLevel::Normal))
+                    .max_concurrent(),
+                count.saturating_sub(1).max(1)
+            );
+        }
+        for (cpu, cap) in [
+            (60., 4),
+            (70., 2),
+            (85., 1),
+            (85., 1),
+            (85., 0),
+            (10., 0),
+            (10., 0),
+            (10., 8),
+        ] {
+            assert_eq!(
+                scaler
+                    .observe(&hot(cpu, PressureLevel::Normal))
+                    .max_concurrent(),
+                cap
+            );
+        }
+        let mut automatic = Config::default();
+        automatic.runners.max_concurrent = 8;
+        scaler.apply_config(&automatic);
+        assert_eq!(
+            scaler
+                .observe(&hot(30., PressureLevel::Normal))
+                .max_concurrent(),
+            5
+        );
     }
 
     #[test]
